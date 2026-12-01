@@ -70,6 +70,37 @@ def _design_pdf() -> bytes:
     return data
 
 
+def _collapsed_row_pdf(*, partial_rule=False, closing_rule=True) -> bytes:
+    """Table whose last band has side rules but no top rule of its own.
+
+    This is the pattern produced by HTML/CSS ``border-collapse``: the band
+    shares its top border with the row above, so the PDF only contains the
+    vertical rules that mark the new row.
+    """
+    document = fitz.open()
+    page = document.new_page(width=595, height=842)
+    left, right = 60, 520
+    xs = [left, 160, 260, 360, 460, right]
+    tops = [60, 100, 140, 180]
+    bottom = 220
+    for top, end in zip(tops[:-1], tops[1:]):
+        for x in xs:
+            page.draw_line(fitz.Point(x, top), fitz.Point(x, end), width=0.8)
+        page.draw_line(fitz.Point(left, top), fitz.Point(right, top), width=0.8)
+    # The last band keeps only the outer edges and the amount divider.
+    for x in (left, 460, right):
+        page.draw_line(fitz.Point(x, tops[-1]), fitz.Point(x, bottom), width=0.8)
+    if partial_rule:
+        page.draw_line(
+            fitz.Point(left, tops[-1]), fitz.Point(360, tops[-1]), width=0.8
+        )
+    if closing_rule:
+        page.draw_line(fitz.Point(left, bottom), fitz.Point(right, bottom), width=0.8)
+    data = document.tobytes()
+    document.close()
+    return data
+
+
 def _context(tmp_path, pdf_bytes: bytes) -> ConversionContext:
     source = tmp_path / "input.pdf"
     source.write_bytes(pdf_bytes)
@@ -647,5 +678,165 @@ def test_layout_colon_alignment_skips_tab_stop_outside_cell():
 
     assert pdf_to_docx._align_colon_columns(document) is False
     assert all("\t" not in paragraph.text for paragraph in paragraphs)
+
+
+def test_layout_repairs_collapsed_table_row():
+    """A band without a top rule must become its own row for pdf2docx."""
+    document = fitz.open(stream=_collapsed_row_pdf(), filetype="pdf")
+    try:
+        assert pdf_to_docx._repair_collapsed_table_rows(document) == 1
+        # Running again finds the new rule and leaves the page alone.
+        assert pdf_to_docx._repair_collapsed_table_rows(document) == 0
+        added = [
+            drawing
+            for drawing in document[0].get_drawings()
+            if abs(drawing["rect"].y0 - 180) < 1
+            and drawing["rect"].width > 400
+        ]
+        assert len(added) == 1
+        assert abs(added[0]["rect"].x0 - 60) < 1
+        assert abs(added[0]["rect"].x1 - 520) < 1
+    finally:
+        document.close()
+
+
+def test_layout_complete_table_is_not_repaired():
+    """A regular grid already has every row border and needs no marker."""
+    document = fitz.open(stream=_form_pdf(), filetype="pdf")
+    try:
+        assert pdf_to_docx._repair_collapsed_table_rows(document) == 0
+    finally:
+        document.close()
+
+
+def test_layout_keeps_intentional_partial_table_rule():
+    """A rule that only spans the header columns is not a collapsed border."""
+    document = fitz.open(
+        stream=_collapsed_row_pdf(partial_rule=True), filetype="pdf"
+    )
+    try:
+        assert pdf_to_docx._repair_collapsed_table_rows(document) == 0
+    finally:
+        document.close()
+
+
+def test_layout_does_not_repair_without_closing_rule():
+    """Stray vertical lines in a diagram must not be turned into a table."""
+    document = fitz.open(
+        stream=_collapsed_row_pdf(closing_rule=False), filetype="pdf"
+    )
+    try:
+        assert pdf_to_docx._repair_collapsed_table_rows(document) == 0
+    finally:
+        document.close()
+
+
+def _set_cell_width(cell, width: int) -> None:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    properties = getattr(cell, "_tc", cell).get_or_add_tcPr()
+    node = properties.find(qn("w:tcW"))
+    if node is None:
+        node = OxmlElement("w:tcW")
+        properties.append(node)
+    node.set(qn("w:type"), "dxa")
+    node.set(qn("w:w"), str(width))
+
+
+def _add_cell_border(cell, edge: str, color: str) -> None:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    properties = getattr(cell, "_tc", cell).get_or_add_tcPr()
+    borders = properties.find(qn("w:tcBorders"))
+    if borders is None:
+        borders = OxmlElement("w:tcBorders")
+        properties.append(borders)
+    node = OxmlElement(f"w:{edge}")
+    node.set(qn("w:val"), "single")
+    node.set(qn("w:color"), color)
+    borders.append(node)
+
+
+def test_layout_repair_marker_border_is_hidden():
+    """The marker separates rows for pdf2docx but must not draw a line."""
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    document = Document()
+    table = document.add_table(rows=2, cols=2)
+    for column in range(2):
+        _add_cell_border(table.cell(0, column), "bottom", "#000000")
+        _add_cell_border(table.cell(1, column), "top", "#FCFCFC")
+
+    assert pdf_to_docx._hide_repair_borders(document) is True
+    for column in range(2):
+        top = table.cell(1, column)._tc.tcPr.find(qn("w:tcBorders")).find(
+            qn("w:top")
+        )
+        bottom = table.cell(0, column)._tc.tcPr.find(qn("w:tcBorders")).find(
+            qn("w:bottom")
+        )
+        assert top.get(qn("w:val")) == "nil"
+        assert bottom.get(qn("w:val")) == "nil"
+    assert pdf_to_docx._hide_repair_borders(document) is False
+
+
+def test_layout_grid_prefers_full_width_row_over_placeholder():
+    """Placeholder header cells must not shrink the real column widths."""
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    document = Document()
+    table = document.add_table(rows=4, cols=6)
+    table.cell(0, 0).merge(table.cell(0, 3))
+    table.cell(3, 0).merge(table.cell(3, 4))
+    specs = [
+        [4200, 3306, 1512],
+        [1148, 1230, 714, 1108, 1540, 1540],
+        [1148, 1230, 714, 1108, 3306, 1512],
+        [7506, 1512],
+    ]
+    for row, row_widths in zip(table.rows, specs):
+        for cell, width in zip(row._tr.findall(qn("w:tc")), row_widths):
+            _set_cell_width(cell, width)
+
+    assert pdf_to_docx._align_table_grids(document) is True
+    grid = [
+        int(column.get(qn("w:w")))
+        for column in table._tbl.tblGrid.findall(qn("w:gridCol"))
+    ]
+    assert grid == [1148, 1230, 714, 1108, 3306, 1512]
+    declared = table._tbl.tblPr.find(qn("w:tblW"))
+    assert int(declared.get(qn("w:w"))) == sum(grid)
+
+
+def test_layout_grid_ignores_placeholder_row_alone():
+    """Without a full-width row there is no trustworthy grid to apply."""
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    document = Document()
+    table = document.add_table(rows=2, cols=6)
+    table.cell(0, 0).merge(table.cell(0, 3))
+    specs = [
+        [4200, 3306, 1512],
+        [1148, 1230, 714, 1108, 1540, 1540],
+    ]
+    for row, row_widths in zip(table.rows, specs):
+        for cell, width in zip(row._tr.findall(qn("w:tc")), row_widths):
+            _set_cell_width(cell, width)
+    before = [
+        column.get(qn("w:w"))
+        for column in table._tbl.tblGrid.findall(qn("w:gridCol"))
+    ]
+
+    assert pdf_to_docx._align_table_grids(document) is False
+    after = [
+        column.get(qn("w:w"))
+        for column in table._tbl.tblGrid.findall(qn("w:gridCol"))
+    ]
+    assert after == before
 
 

@@ -1295,6 +1295,224 @@ def _relax_layout_row_heights(document) -> bool:
     return changed
 
 
+def _rule_segments(
+    page: fitz.Page,
+) -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float]]]:
+    """Collect long horizontal and vertical rules drawn on a page.
+
+    Returns ``(horizontal, vertical)`` where a horizontal rule is
+    ``(x0, x1, y)`` and a vertical rule is ``(x, y0, y1)``.
+    """
+    horizontal: list[tuple[float, float, float]] = []
+    vertical: list[tuple[float, float, float]] = []
+    for drawing in page.get_drawings():
+        for item in drawing.get("items", []):
+            if item[0] == "l":
+                start, end = item[1], item[2]
+                dx = abs(end.x - start.x)
+                dy = abs(end.y - start.y)
+                if dy <= 1 and dx >= 20:
+                    horizontal.append(
+                        (float(min(start.x, end.x)), float(max(start.x, end.x)),
+                         float((start.y + end.y) / 2))
+                    )
+                elif dx <= 1 and dy >= 8:
+                    vertical.append(
+                        (float((start.x + end.x) / 2), float(min(start.y, end.y)),
+                         float(max(start.y, end.y)))
+                    )
+            elif item[0] == "re":
+                # Many HTML-to-PDF exporters draw rules as hairline rectangles.
+                rect = fitz.Rect(item[1])
+                if rect.height <= 2.5 and rect.width >= 20:
+                    horizontal.append(
+                        (float(rect.x0), float(rect.x1), float((rect.y0 + rect.y1) / 2))
+                    )
+                elif rect.width <= 2.5 and rect.height >= 8:
+                    vertical.append(
+                        (float((rect.x0 + rect.x1) / 2), float(rect.y0), float(rect.y1))
+                    )
+    return horizontal, vertical
+
+
+def _coverage(
+    horizontal: list[tuple[float, float, float]], y: float, x0: float, x1: float
+) -> float:
+    """Fraction of ``[x0, x1]`` covered by horizontal rules at ``y``."""
+    intervals = sorted(
+        (max(x0, left), min(x1, right))
+        for left, right, line_y in horizontal
+        if abs(line_y - y) <= 0.8 and right > x0 and left < x1
+    )
+    covered = 0.0
+    cursor = x0
+    for left, right in intervals:
+        if right <= cursor:
+            continue
+        covered += right - max(left, cursor)
+        cursor = max(cursor, right)
+    width = x1 - x0
+    return covered / width if width > 0 else 0.0
+
+
+# pdf2docx renders the near-white repair rule (0.99 gray) as #FCFCFC.
+_REPAIR_BORDER_COLOR = "FCFCFC"
+
+
+def _repair_collapsed_table_rows(doc: fitz.Document) -> int:
+    """Add invisible row separators where a collapsed table border is missing.
+
+    HTML/CSS tables with ``border-collapse`` sometimes share the top border of
+    a row with the row above, so a row (typically a merged TERBILANG/total
+    band) has vertical rules but no horizontal rule of its own. pdf2docx then
+    treats the band as part of the row above and redistributes its text over
+    the column cells, which cuts words like "TERBILANG" into fragments.
+
+    Drawing a near-white rule at the point where the new row's vertical rules
+    start restores the row for the layout engine. Near-white separates the row
+    for pdf2docx without being visible on the page; the leftover border is
+    cleared again in :func:`_hide_repair_borders`.
+    """
+    repaired = 0
+    for page in doc:
+        horizontal, vertical = _rule_segments(page)
+        if len(vertical) < 3:
+            continue
+        # Group vertical rules by the y coordinate where they start (the top
+        # of a row). A cluster of at least three rules across a wide span is a
+        # strong sign of a row boundary; a chart axis or a lone divider is not.
+        starts: list[list[tuple[float, float, float]]] = []
+        for rule in sorted(vertical, key=lambda item: item[1]):
+            if starts and abs(rule[1] - starts[-1][0][1]) <= 0.8:
+                starts[-1].append(rule)
+            else:
+                starts.append([rule])
+        minimum_width = page.rect.width * 0.25
+        candidates: list[tuple[float, float, float]] = []
+        for group in starts:
+            y = group[0][1]
+            xs = sorted({round(rule[0], 1) for rule in group})
+            if len(xs) < 3:
+                continue
+            x0, x1 = xs[0], xs[-1]
+            if x1 - x0 < minimum_width:
+                continue
+            # Only a completely absent border is repaired. A partially drawn
+            # border is intentional (e.g. the sub-header row that only spans
+            # the KODE columns) and must be left alone.
+            if _coverage(horizontal, y, x0, x1) > 0.1:
+                continue
+            # A full closing rule below proves this is a table row, not a
+            # stray group of lines in a diagram.
+            if not any(
+                line_y > y + 3
+                and line_y - y <= 40
+                and _coverage(horizontal, line_y, x0, x1) >= 0.8
+                for _left, _right, line_y in horizontal
+            ):
+                continue
+            candidates.append((y, x0, x1))
+
+        # A merged band may expose several consecutive vertical starts (e.g.
+        # the Catatan strip and then the TERBILANG strip). The real row starts
+        # at the last one, immediately above the closing rule; adding a line
+        # for every intermediate start would draw borders that the PDF does
+        # not have.
+        for y, x0, x1 in candidates:
+            if any(
+                other_y > y
+                and other_y - y <= 40
+                and min(x1, other_x1) - max(x0, other_x0) > 0.8 * (x1 - x0)
+                for other_y, other_x0, other_x1 in candidates
+            ):
+                continue
+            page.draw_line(
+                fitz.Point(x0, y),
+                fitz.Point(x1, y),
+                color=(0.99, 0.99, 0.99),
+                width=0.5,
+                overlay=False,
+            )
+            repaired += 1
+            logger.debug(
+                "pdf_to_docx page=%s added collapsed-row border at y=%.1f (x %.1f-%.1f)",
+                page.number + 1,
+                y,
+                x0,
+                x1,
+            )
+    return repaired
+
+
+def _cell_border(cell, edge: str):
+    """Return the ``w:tcBorders`` child for ``edge``, if the cell declares it."""
+    properties = next(
+        (child for child in cell if _xml_local_name(child.tag) == "tcPr"), None
+    )
+    if properties is None:
+        return None
+    borders = next(
+        (child for child in properties if _xml_local_name(child.tag) == "tcBorders"),
+        None,
+    )
+    if borders is None:
+        return None
+    return next(
+        (child for child in borders if _xml_local_name(child.tag) == edge), None
+    )
+
+
+def _style_cell_border(cell, edge: str, style: str) -> bool:
+    border = _cell_border(cell, edge)
+    if border is None or border.get(qn("w:val")) == style:
+        return False
+    border.set(qn("w:val"), style)
+    return True
+
+
+def _hide_repair_borders(document) -> bool:
+    """Clear the fake rule that :func:`_repair_collapsed_table_rows` added.
+
+    The near-white marker gives pdf2docx the row boundary it was missing, but
+    pdf2docx then also draws a black border on the shared edge (usually the
+    bottom border of the row above the marker). The original PDF has no rule
+    there, so the marker row's top and the previous row's bottom are switched
+    off while the rows themselves stay separate.
+    """
+    changed = False
+    for table in document.element.body.iter(qn("w:tbl")):
+        rows = [child for child in table if _xml_local_name(child.tag) == "tr"]
+        for index, row in enumerate(rows):
+            cells = [
+                child for child in row if _xml_local_name(child.tag) == "tc"
+            ]
+            marker = False
+            for cell in cells:
+                border = _cell_border(cell, "top")
+                if border is None:
+                    continue
+                if (border.get(qn("w:val")) or "") in ("nil", "none"):
+                    continue
+                color = (border.get(qn("w:color")) or "").lstrip("#").upper()
+                if color == _REPAIR_BORDER_COLOR:
+                    marker = True
+                    break
+            if not marker:
+                continue
+            for cell in cells:
+                if _style_cell_border(cell, "top", "nil"):
+                    changed = True
+            if index == 0:
+                continue
+            previous = rows[index - 1]
+            for cell in previous:
+                if _xml_local_name(cell.tag) != "tc":
+                    continue
+                if _style_cell_border(cell, "bottom", "nil"):
+                    changed = True
+    return changed
+
+
 def _convert_layout_mode(
     ctx: ConversionContext,
     scanned_pages: list[int],
@@ -1304,8 +1522,26 @@ def _convert_layout_mode(
     """Convert with pdf2docx, which preserves page geometry and visual objects."""
     from pdf2docx import Converter
 
+    # Repair tables whose row border is missing from the PDF vector data before
+    # layout analysis. The original file is still used for number fitting and
+    # font embedding below.
+    layout_source = ctx.input
+    try:
+        repair_doc = fitz.open(ctx.input)
+        try:
+            if _repair_collapsed_table_rows(repair_doc):
+                layout_source = ctx.workdir / "layout-source.pdf"
+                repair_doc.save(
+                    layout_source, garbage=3, deflate=True, clean=True
+                )
+        finally:
+            repair_doc.close()
+    except Exception as exc:
+        logger.warning("pdf_to_docx collapsed-row repair skipped: %s", exc)
+        layout_source = ctx.input
+
     output = ctx.workdir / "converted.docx"
-    converter = Converter(str(ctx.input))
+    converter = Converter(str(layout_source))
     try:
         converter.convert(str(output))
     finally:
@@ -1335,6 +1571,8 @@ def _convert_layout_mode(
         if section.orientation != desired:
             section.orientation = desired
             changed = True
+    if _hide_repair_borders(document):
+        changed = True
     numbers_fitted = _fit_table_numbers(document, ctx.input)
     if numbers_fitted:
         changed = True
@@ -2782,33 +3020,36 @@ def _align_table_grids(document) -> bool:
         row_boundaries: list[list[int]] = []
         row_spans: list[list[int]] = []
         aligned = True
+        usable = True
         total: int | None = None
         for row in rows:
             cells = [
                 child for child in row if _xml_local_name(child.tag) == "tc"
             ]
             if not cells:
-                aligned = False
+                usable = False
                 break
             boundaries = [0]
             spans: list[int] = []
             for cell in cells:
                 info = _table_cell_width(cell)
                 if info is None:
-                    aligned = False
+                    usable = False
                     break
                 span, width = info
                 spans.append(span)
                 boundaries.append(boundaries[-1] + width)
-            if not aligned:
+            if not usable:
                 break
             if total is None:
                 total = boundaries[-1]
             elif boundaries[-1] != total:
+                # Keep collecting rows: a later row may still describe the
+                # real column widths even though this one is a placeholder.
                 aligned = False
             row_boundaries.append(boundaries)
             row_spans.append(spans)
-        if not row_boundaries or not total:
+        if not usable or not row_boundaries or not total:
             continue
 
         widths: list[int] | None = None
@@ -2833,9 +3074,18 @@ def _align_table_grids(document) -> bool:
         if widths is None:
             # Rows disagree: a row without merged cells still spells out every
             # column width exactly, so use it rather than keeping a uniform
-            # default grid that LibreOffice would follow.
+            # default grid that LibreOffice would follow. Such a row must also
+            # span the table's full width: pdf2docx often adds placeholder
+            # cells to the continuation of a vertically merged header, and
+            # those cells are narrower than the cells they continue. Using
+            # them would shrink the URAIAN/Jumlah columns and wrap long
+            # amounts onto a second page.
             for boundaries, spans in zip(row_boundaries, row_spans):
-                if len(spans) == len(columns) and all(span == 1 for span in spans):
+                if (
+                    len(spans) == len(columns)
+                    and all(span == 1 for span in spans)
+                    and boundaries[-1] == total
+                ):
                     widths = [
                         right - left
                         for left, right in zip(boundaries, boundaries[1:])
