@@ -69,6 +69,32 @@ def test_registration_login_profile_and_logout(client):
     assert client.get("/api/v1/auth/me").status_code == 200
 
 
+def test_email_change_requires_current_password(client):
+    email = unique_email()
+    client.post(
+        "/api/v1/auth/register",
+        json={"name": "Mail User", "email": email, "password": "Password123"},
+    )
+    new_email = unique_email()
+
+    missing = client.patch("/api/v1/auth/me", json={"email": new_email})
+    assert missing.status_code == 401, missing.text
+    assert client.get("/api/v1/auth/me").json()["email"] == email
+
+    wrong = client.patch(
+        "/api/v1/auth/me", json={"email": new_email, "current_password": "WrongPassword1"}
+    )
+    assert wrong.status_code == 401
+    assert client.get("/api/v1/auth/me").json()["email"] == email
+
+    changed = client.patch(
+        "/api/v1/auth/me",
+        json={"email": new_email, "current_password": "Password123"},
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["email"] == new_email
+
+
 def test_registration_validation(client):
     weak = client.post(
         "/api/v1/auth/register",

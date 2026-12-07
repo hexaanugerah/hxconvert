@@ -230,7 +230,7 @@ export default function DashboardPage() {
               <UsageRow label="Masa simpan hasil" value={`${stats?.usage.result_ttl_hours ?? "—"} jam`} />
               <UsageRow label="Konversi gagal" value={String(stats?.failed ?? 0)} />
               <div className="rounded-lg bg-muted/50 p-3 text-xs text-muted-foreground">
-                Berkas masukan dihapus setelah pekerjaan selesai. Hasil konversi dihapus otomatis saat masa simpan berakhir.
+                Berkas masukan dan hasil konversi disimpan sementara lalu dihapus otomatis saat masa simpan berakhir.
               </div>
             </CardContent>
           </Card>

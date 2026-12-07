@@ -304,6 +304,7 @@ Respons `202 Accepted` (status awal `queued`; pemrosesan berjalan setelah respon
   "status": "queued",
   "file_size": 2382,
   "output_filename": null,
+  "queue_position": null,
   "output_size": null,
   "error_message": null,
   "warnings": [],
@@ -317,6 +318,11 @@ Respons `202 Accepted` (status awal `queued`; pemrosesan berjalan setelah respon
   "pages": []
 }
 ```
+
+Bila `MAX_CONCURRENT_CONVERSIONS` sedang terpakai, pekerjaan tetap `queued` dan
+dijalankan otomatis begitu ada slot. `GET /api/v1/conversions/{job_id}` mengisi
+`queue_position` (1 = berikutnya dijalankan) selama pekerjaan masih menunggu, dan
+`null` setelah mulai diproses.
 
 Setelah pekerjaan selesai, `page_count` dan `pages` berisi hasil pemeriksaan nyata.
 Contoh PDF 8 halaman:
@@ -355,7 +361,7 @@ Kemungkinan error: `413`, `415`, `422` (opsi/JSON atau jumlah berkas), `429`.
 | `mode` | Perilaku |
 |---|---|
 | `auto` (default) | Klasifikasi per halaman: halaman pindai (tanpa lapisan teks) jadi gambar, halaman teks jadi teks edit, halaman campuran/desain memakai `pdf2docx`. Dokumen desain/slide (teks menyatu dengan gambar atau bidang warna, mis. ekspor Canva/Figma) memakai mesin tata letak: gambar dan posisi asli dipertahankan, tetapi teksnya tetap berupa teks Word yang dapat diedit. Halaman tanpa lapisan teks tetap menjadi gambar karena tidak ada teks untuk diekstrak. |
-| `fast` | Setiap halaman dirender sebagai **JPEG** pada `fast_dpi` (default 72) tanpa analisis tata letak. Paling cepat untuk batch besar: terukur 4,5 detik untuk 20 PDF 12 halaman berfoto, dibanding 26,8 detik pada mode `auto`. Teks tidak dapat diedit dan hasilnya sekualitas pratinjau layar; naikkan `fast_dpi` (72–200) bila perlu lebih tajam. |
+| `fast` | Setiap halaman dirender sebagai **JPEG** pada `fast_dpi` (default 72) tanpa analisis tata letak. Terukur 4,5 detik untuk 20 PDF 12 halaman berfoto; mode `auto` kini 3,2–3,3 detik untuk berkas yang sama, jadi `fast` tinggal berguna bila kecepatan benar-benar di atas segalanya. Teks tidak dapat diedit dan hasilnya sekualitas pratinjau layar; naikkan `fast_dpi` (72–200) bila perlu lebih tajam. |
 | `layout` | Memakai `pdf2docx`: ukuran halaman, posisi teks, tabel, gambar raster, dan grafik vektor dipertahankan. Gambar JPEG2000/CMYK dinormalisasi. Teks tetap dapat diedit, tetapi posisinya berada dalam kotak mengambang. |
 | `editable` | Alur Word sebaris (heading, paragraf, tabel asli, gambar sebaris, section per ukuran halaman). Lebih mudah diedit, posisi visual tidak persis. |
 | `full-image` | "Seperti foto": setiap halaman dirender sebagai PNG 300 DPI. Paling setia secara visual, tanpa OCR; teks tidak dapat diedit. |
@@ -371,10 +377,10 @@ Trade-off kecepatan, ketajaman, dan ukuran hasil (diukur dengan `backend/benchma
 | `mode` | 20 berkas | 50 berkas | Ukuran DOCX hasil |
 |---|---|---|---|
 | `fast` (72 DPI) | 4,45–4,71 dtk | 7,42–7,62 dtk | ±0,6 MB/berkas |
-| `auto` | 33,8–38,6 dtk | — | ±13 MB/berkas |
+| `auto` | 3,19–3,32 dtk | — | ±1,7 MB/berkas |
 | `full-image` (300 DPI PNG) | — | 84–104 dtk (ZIP 12–26 dtk) | ±21 MB/berkas (ZIP 1,07 GB) |
 
-`fast` adalah satu-satunya mode yang berada di bawah 5 detik untuk 20 PDF bergambar, dengan konsekuensi teks tidak dapat diedit dan ketajaman setara pratinjau layar. `full-image` mempertahankan ketajaman cetak, tetapi 50 berkas menghasilkan arsip 1,07 GB sehingga pengemasan ZIP menjadi bottleneck (12–26 dtk), bukan konversinya.
+Dua hal membuat jalur editable (`auto` untuk PDF berteks) jauh lebih cepat tanpa mengubah isi yang bisa diedit: tabel dideteksi hanya pada halaman yang memang menggambar garis/kotak (pdfplumber hanya menemukan tabel dari garis), dan gambar JPEG disalin apa adanya ke DOCX alih-alih di-decode lalu di-encode ulang ke PNG (pikselnya identik, berkasnya tidak membengkak). Pada PDF 36 halaman berfoto 5,1 MB, satu berkas turun dari 8,5 detik ke 0,7 detik dan DOCX dari 39 MB ke 4,9 MB; 15 berkas seperti itu selesai dalam 1,9–2,0 detik di mesin 8 core. Gambar yang perlu dinormalisasi (CMYK, JPEG2000, rotasi EXIF, atau soft mask) tetap melewati jalur PNG lama. `full-image` mempertahankan ketajaman cetak, tetapi 50 berkas menghasilkan arsip 1,07 GB sehingga pengemasan ZIP menjadi bottleneck (12–26 dtk), bukan konversinya.
 
 Batas ZIP batch: arsip tetap dibuat dan pengguna diberi peringatan di `warnings` bila total hasil melebihi 250 MB; arsip tidak dibuat sama sekali bila melebihi 2048 MB, dan setiap berkas tetap dapat diunduh sendiri melalui `batch_results[].download_url`.
 

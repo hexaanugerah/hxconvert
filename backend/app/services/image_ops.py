@@ -237,18 +237,26 @@ def compress_image(ctx: ConversionContext) -> ConversionResult:
     compressed = output.stat().st_size
     warnings: list[str] = []
     if compressed >= original:
-        # No gain: return the original bytes, but only under the original
-        # extension. Keeping a copy of a PNG under a .jpg name would produce
-        # a file the browser cannot decode.
-        fmt = _original_format(ctx.input)
-        output = ctx.workdir / f"compressed.{fmt}"
-        import shutil
+        # No gain. Handing the original bytes back is only safe when the
+        # extension describes those same bytes; a BMP/TIFF/GIF copied to
+        # `compressed.png` (or a JPG named .png) would be a file no browser can
+        # decode. For those formats the real re-encoded result already on disk
+        # is kept instead.
+        if ctx.input.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+            fmt = _original_format(ctx.input)
+            output = ctx.workdir / f"compressed.{fmt}"
+            import shutil
 
-        shutil.copyfile(ctx.input, output)
-        warnings.append(
-            "Gambar asli sudah optimal; berkas asli dikembalikan tanpa perubahan. "
-            "Coba kualitas lebih rendah atau format WebP untuk hasil lebih kecil."
-        )
+            shutil.copyfile(ctx.input, output)
+            warnings.append(
+                "Gambar asli sudah optimal; berkas asli dikembalikan tanpa perubahan. "
+                "Coba kualitas lebih rendah atau format WebP untuk hasil lebih kecil."
+            )
+        else:
+            warnings.append(
+                "Gambar asli sudah optimal untuk formatnya; hasil re-encode ke "
+                f"{fmt.upper()} ({compressed} byte) disimpan agar dapat dibuka di peramban."
+            )
     else:
         saved = (original - compressed) / original * 100
         warnings.append(
@@ -340,6 +348,11 @@ def image_to_text(ctx: ConversionContext) -> ConversionResult:
     rotate = int(ctx.options.get("rotate", 0) or 0)
     if rotate in (90, 180, 270):
         image = image.rotate(-rotate, expand=True)
+    if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+        # OCR needs ink on paper, not ink on transparency: composite onto white
+        # before the alpha channel is dropped, otherwise a transparent-background
+        # screenshot becomes black-on-black and yields no text.
+        image = _flatten(image)
     if bool(ctx.options.get("grayscale", True)):
         image = ImageOps.autocontrast(image.convert("L"))
 

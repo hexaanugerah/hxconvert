@@ -12,6 +12,7 @@ def make_settings(**overrides) -> Settings:
         "database_url": "sqlite://",
         "storage_dir": Path("storage"),
         "environment": "development",
+        "secret_key": "test-secret-key-not-for-production-use",
         "cookie_samesite": "lax",
         "cookie_secure": None,
     }
@@ -70,3 +71,21 @@ def test_invalid_cookie_samesite_is_rejected():
 def test_absolute_storage_dir_is_kept(tmp_path):
     settings = make_settings(storage_dir=tmp_path)
     assert settings.storage_dir == tmp_path
+
+
+@pytest.mark.parametrize("secret_key", ["dev-only-change-me", "   "])
+def test_production_rejects_the_development_secret_key(secret_key):
+    # Tokens are signed with SECRET_KEY; keeping the shared development value in
+    # production lets anyone forge a login.
+    with pytest.raises(ValidationError, match="SECRET_KEY must be changed"):
+        make_settings(environment="production", secret_key=secret_key)
+
+
+def test_production_accepts_a_real_secret_key():
+    settings = make_settings(environment="production", secret_key="a" * 48)
+    assert settings.secret_key == "a" * 48
+
+
+def test_development_still_allows_the_default_secret_key():
+    settings = make_settings(environment="development", secret_key="dev-only-change-me")
+    assert settings.secret_key == "dev-only-change-me"

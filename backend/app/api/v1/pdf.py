@@ -17,14 +17,14 @@ from app.core.database import get_db
 from app.core.errors import ConversionError, UnsupportedFormatError, ValidationAppError
 from app.core.rate_limit import enforce_rate_limit
 from app.core.security import get_optional_user
-from app.core.storage import extension_of
+from app.core.storage import extension_of, read_upload_limited
 from app.models.user import User
 from app.schemas.conversion import ConversionJobOut
 from app.services.capabilities import ocr_available
 from app.services.job_creation import create_job
 from app.services.ocr import ocr_pdf_page_lines
 from app.services.pdf_editor import _remove_page_graphics, extract_page_drawings
-from app.workers.runner import run_conversion_job
+from app.workers.dispatcher import run_queued_job
 
 router = APIRouter(prefix="/pdf", tags=["pdf"])
 ocr_router = APIRouter(tags=["ocr"])
@@ -38,11 +38,11 @@ async def pdf_drawings(
     """List editable vector paths from a PDF for the browser editor."""
     if len(files) != 1 or extension_of(files[0].filename) != ".pdf":
         raise UnsupportedFormatError("Editor shape menerima tepat satu berkas PDF.")
-    data = await files[0].read()
-    if len(data) > settings.max_upload_mb * 1024 * 1024:
-        raise ValidationAppError(
-            f"Berkas melebihi batas {settings.max_upload_mb} MB untuk editor PDF."
-        )
+    data = await read_upload_limited(
+        files[0],
+        settings.max_upload_mb * 1024 * 1024,
+        message=f"Berkas melebihi batas {settings.max_upload_mb} MB untuk editor PDF.",
+    )
     try:
         doc = fitz.open(stream=data, filetype="pdf")
     except Exception as exc:
@@ -75,11 +75,11 @@ async def pdf_background_without_shapes(
     """Render a page with vector paths removed but text and images untouched."""
     if len(files) != 1 or extension_of(files[0].filename) != ".pdf":
         raise UnsupportedFormatError("Pilih satu berkas PDF untuk merender halaman.")
-    data = await files[0].read()
-    if len(data) > settings.max_upload_mb * 1024 * 1024:
-        raise ValidationAppError(
-            f"Berkas melebihi batas {settings.max_upload_mb} MB untuk editor PDF."
-        )
+    data = await read_upload_limited(
+        files[0],
+        settings.max_upload_mb * 1024 * 1024,
+        message=f"Berkas melebihi batas {settings.max_upload_mb} MB untuk editor PDF.",
+    )
     try:
         doc = fitz.open(stream=data, filetype="pdf")
     except Exception as exc:
@@ -115,12 +115,11 @@ async def ocr_page_layout(
     if extension_of(upload.filename) != ".pdf":
         raise UnsupportedFormatError("OCR layout hanya menerima berkas PDF.")
 
-    data = await upload.read()
-    limit = settings.max_upload_mb * 1024 * 1024
-    if len(data) > limit:
-        raise ValidationAppError(
-            f"Berkas melebihi batas {settings.max_upload_mb} MB untuk OCR per halaman."
-        )
+    data = await read_upload_limited(
+        upload,
+        settings.max_upload_mb * 1024 * 1024,
+        message=f"Berkas melebihi batas {settings.max_upload_mb} MB untuk OCR per halaman.",
+    )
     if not data:
         raise ValidationAppError("Berkas PDF kosong.")
 
@@ -201,7 +200,7 @@ async def merge_pdfs_endpoint(
         request=request, response=response, db=db, user=user,
         tool_id="merge-pdf", uploads=files,
     )
-    background_tasks.add_task(run_conversion_job, job.id)
+    background_tasks.add_task(run_queued_job, job.id)
     return job_to_out(job)
 
 
@@ -220,7 +219,7 @@ async def split_pdf_endpoint(
         request=request, response=response, db=db, user=user,
         tool_id="split-pdf", uploads=files, raw_options=_parse_options(options),
     )
-    background_tasks.add_task(run_conversion_job, job.id)
+    background_tasks.add_task(run_queued_job, job.id)
     return job_to_out(job)
 
 
@@ -238,7 +237,7 @@ async def compress_pdf_endpoint(
         request=request, response=response, db=db, user=user,
         tool_id="compress-pdf", uploads=files,
     )
-    background_tasks.add_task(run_conversion_job, job.id)
+    background_tasks.add_task(run_queued_job, job.id)
     return job_to_out(job)
 
 
@@ -269,5 +268,5 @@ async def ocr_endpoint(
         request=request, response=response, db=db, user=user,
         tool_id=tool_id, uploads=files, raw_options={"language": language},
     )
-    background_tasks.add_task(run_conversion_job, job.id)
+    background_tasks.add_task(run_queued_job, job.id)
     return job_to_out(job)

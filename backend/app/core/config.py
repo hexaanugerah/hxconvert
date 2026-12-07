@@ -2,11 +2,16 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 PROJECT_DIR = BACKEND_DIR.parent
+
+# Used when no SECRET_KEY is configured. Fine for local development, but a
+# production deployment that keeps it would sign tokens with a key everybody
+# can read from the repository.
+DEFAULT_SECRET_KEY = "dev-only-change-me"
 
 
 class Settings(BaseSettings):
@@ -20,7 +25,7 @@ class Settings(BaseSettings):
     environment: str = "development"
     api_prefix: str = "/api/v1"
 
-    secret_key: str = "dev-only-change-me"
+    secret_key: str = DEFAULT_SECRET_KEY
     access_token_expire_minutes: int = 60 * 24 * 7
 
     database_url: str = f"sqlite:///{(BACKEND_DIR / 'docuconvert.db').as_posix()}"
@@ -53,6 +58,15 @@ class Settings(BaseSettings):
     compare_max_pages: int = 25
     allow_anonymous: bool = True
     rate_limit_per_minute: int = 60
+    # Honour ``X-Forwarded-For`` for rate limiting and anonymous quotas. Keep
+    # this on behind nginx or a load balancer; turn it off when the API is
+    # exposed directly. Only the entries appended by our own proxies are read
+    # (see ``rate_limit.client_ip``), never the client-supplied leftmost ones.
+    trust_forwarded_for: bool = True
+    # Number of reverse proxies in front of the API. The client address is this
+    # many entries from the right of ``X-Forwarded-For``: 1 for a single nginx
+    # edge, 2 for a chain such as Vercel in front of Railway.
+    trusted_proxy_hops: int = 1
 
     # Per-identity quota for the rolling last 24 hours. ``0`` disables a limit.
     # Registered users usually get more headroom than anonymous visitors.
@@ -68,6 +82,11 @@ class Settings(BaseSettings):
     # parallelism across cores); subprocess tools (LibreOffice/Word) keep the
     # thread pool. ``0`` means auto: half the cores, capped at six.
     conversion_workers: int = 0
+    # Conversions allowed to run at the same time, counted from the database so
+    # the limit also holds when several API processes share one database. A job
+    # beyond the limit stays queued and is started as soon as a slot frees up.
+    # ``0`` disables the limit (every job starts immediately).
+    max_concurrent_conversions: int = 2
     # Persisted results and the batch ZIP normally each read the converted bytes,
     # so a 20-file all-image batch writes several hundred MB once for the downloads
     # and once for the archive. When the workdir and the output volume are the same,
@@ -79,19 +98,21 @@ class Settings(BaseSettings):
     #   ``"copy"`` — the old behaviour, one copy per result, no hard links.
     result_persist_mode: str = "hardlink"
 
-    # Content-hash cache for single-file conversions. A batch conversion first
-    # checks this cache so repeated conversions of identical inputs (e.g. common
-    # templates re-uploaded many times) are served from the cache instead of
-    # re-running the converter. Cached results are copied into the cache with
-    # shutil.copy2; the persist hard-link optimisation above does not apply to
-    # cache entries (the cache owns its own copy), and cache hits are excluded
-    # from quota/major-metric counting already by the job-creation path.
+    # Content-hash cache for single-file conversions. The same input bytes with
+    # the same tool/options reuse the previous result instead of re-running the
+    # converter. Cached results are copied into the cache with shutil.copy2; the
+    # persist hard-link optimisation above does not apply to cache entries (the
+    # cache owns its own copy). A cache hit still counts as one job against the
+    # daily quota — the request was made — it only skips the conversion work.
+    # Batch conversions do not consult this cache.
     result_cache_hours: int = 6
     result_cache_max_file_mb: int = 50
+    # Uploads are the heavy part of a request: the files are spooled to disk and
+    # hashed before the job starts. Only this many are accepted at once per
+    # process; further requests wait briefly and then fail with HTTP 503 instead
+    # of piling up. Values below 1 are treated as 1.
     max_concurrent_uploads: int = 3
     zip_compression_level: int = 6
-    result_cache_hours: int = 6
-    result_cache_max_file_mb: int = 50
 
     cors_origins: str = (
         "http://localhost:3000,http://127.0.0.1:3000,"
@@ -124,6 +145,19 @@ class Settings(BaseSettings):
         if url.startswith("postgresql://"):
             return "postgresql+psycopg://" + url[len("postgresql://"):]
         return url
+
+    @model_validator(mode="after")
+    def _require_production_secret_key(self):
+        """Refuse to start production with the development signing key."""
+        if self.environment.strip().lower() != "production":
+            return self
+        if not self.secret_key.strip() or self.secret_key.strip() == DEFAULT_SECRET_KEY:
+            raise ValueError(
+                "SECRET_KEY must be changed when ENVIRONMENT=production. "
+                "Generate one with: python -c \"import secrets; "
+                "print(secrets.token_urlsafe(48))\"."
+            )
+        return self
 
     @field_validator("cookie_samesite")
     @classmethod

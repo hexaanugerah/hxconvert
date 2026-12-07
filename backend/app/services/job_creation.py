@@ -1,15 +1,23 @@
 """Shared job creation used by every upload endpoint."""
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import json
+import threading
 import time
 
 from fastapi import Request, Response, UploadFile
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.errors import RateLimitError, UnsupportedFormatError, ValidationAppError
+from app.core.errors import (
+    RateLimitError,
+    ServiceBusyError,
+    UnsupportedFormatError,
+    ValidationAppError,
+)
+from app.core.rate_limit import client_fingerprint, client_ip
 from app.core.security import AuthError, get_or_create_guest_id
 from app.core.timing import log_stage
 from app.core.storage import (
@@ -27,6 +35,15 @@ from app.repositories.conversions import identity_usage_since
 from app.services.registry import ToolSpec, get_tool, require_available
 
 QUOTA_WINDOW = timedelta(hours=24)
+# How long a request may wait for a free upload slot before the API answers 503.
+# Uploads spool to disk, so queueing them indefinitely only moves the pile from
+# the CPU into open connections.
+UPLOAD_SLOT_WAIT_SECONDS = 30.0
+# Interval between slot checks; short enough that a waiting request starts as
+# soon as a slot frees up, long enough to stay invisible next to the upload.
+UPLOAD_SLOT_POLL_SECONDS = 0.05
+# Upper bound for a JSON-typed option (the PDF editor's element list).
+MAX_JSON_OPTION_CHARS = 200_000
 
 
 def _quota_limits(registered: bool) -> tuple[int, int]:
@@ -43,6 +60,7 @@ def enforce_daily_quota(
     registered: bool,
     incoming_bytes: int = 0,
     exclude_job_id: str | None = None,
+    client_hash: str | None = None,
 ) -> None:
     """Reject a job that would exceed the identity's rolling 24-hour quota.
 
@@ -58,6 +76,7 @@ def enforce_daily_quota(
         guest_id=guest_id,
         since=utcnow() - QUOTA_WINDOW,
         exclude_job_id=exclude_job_id,
+        client_hash=client_hash,
     )
     if job_limit and used_jobs >= job_limit:
         raise RateLimitError(
@@ -100,18 +119,24 @@ def validate_options(tool: ToolSpec, raw: dict) -> dict:
             resolved[option.name] = value if value in allowed else option.default
         elif option.type == "json":
             # The PDF editor sends its element list as JSON; it can be larger
-            # than a normal text option, but stays bounded.
-            resolved[option.name] = (
-                json.dumps(value)
-                if isinstance(value, (dict, list))
-                else str(value)[:200_000]
+            # than a normal text option, but stays bounded. Truncating the
+            # payload would silently produce invalid JSON, so an oversized
+            # value is rejected with a clear message instead.
+            serialized = (
+                json.dumps(value) if isinstance(value, (dict, list)) else str(value)
             )
+            if len(serialized) > MAX_JSON_OPTION_CHARS:
+                raise ValidationAppError(
+                    f"Opsi '{option.label}' terlalu besar "
+                    f"(maksimal {MAX_JSON_OPTION_CHARS} karakter)."
+                )
+            resolved[option.name] = serialized
         else:
             resolved[option.name] = str(value)[:2000]
     return resolved
 
 
-async def create_job(
+async def _create_job(
     *,
     request: Request,
     response: Response,
@@ -143,6 +168,9 @@ async def create_job(
     guest_id = None if user else get_or_create_guest_id(request, response)
     if user is None and guest_id is None:
         raise AuthError("Masuk untuk memulai konversi.")
+    # Guests are also limited by address: a cookie can be discarded at will, the
+    # address a request comes from cannot (behind a trusted proxy).
+    client_hash = None if user else client_fingerprint(client_ip(request))
 
     # Check the job count before any file is written, and the size quota again
     # below once the real uploaded size is known.
@@ -151,11 +179,13 @@ async def create_job(
         user_id=user.id if user else None,
         guest_id=guest_id,
         registered=user is not None,
+        client_hash=client_hash,
     )
 
     job = ConversionJob(
         user_id=user.id if user else None,
         guest_id=guest_id,
+        client_hash=client_hash,
         tool=tool.id,
         original_filename="",
         input_format="",
@@ -213,6 +243,7 @@ async def create_job(
             registered=user is not None,
             incoming_bytes=total_size,
             exclude_job_id=job.id,
+            client_hash=client_hash,
         )
 
         # Keep the order the user selected; the worker reads it back.
@@ -229,3 +260,63 @@ async def create_job(
 
     db.refresh(job)
     return job
+
+
+_slot_guard = threading.Lock()
+_slot_state: tuple[int, threading.BoundedSemaphore] | None = None
+
+
+def _upload_slots() -> threading.BoundedSemaphore:
+    """Process-wide upload slots shared by every upload endpoint."""
+    global _slot_state
+    limit = max(1, settings.max_concurrent_uploads)
+    with _slot_guard:
+        if _slot_state is None or _slot_state[0] != limit:
+            _slot_state = (limit, threading.BoundedSemaphore(limit))
+        return _slot_state[1]
+
+
+async def _wait_for_slot(semaphore: threading.BoundedSemaphore) -> bool:
+    """Wait for a free slot without blocking the event loop or a thread.
+
+    Polling instead of handing the blocking acquire to a worker thread keeps the
+    default executor free: those threads are needed by the uploads that already
+    hold a slot, so blocking them would stall the very work being waited on.
+    """
+    deadline = time.monotonic() + max(0.0, UPLOAD_SLOT_WAIT_SECONDS)
+    while True:
+        if semaphore.acquire(blocking=False):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(UPLOAD_SLOT_POLL_SECONDS)
+
+
+async def create_job(
+    *,
+    request: Request,
+    response: Response,
+    db: Session,
+    user: User | None,
+    tool_id: str,
+    uploads: list[UploadFile],
+    raw_options: dict | None = None,
+) -> ConversionJob:
+    """Create a job while holding one of ``max_concurrent_uploads`` slots."""
+    semaphore = _upload_slots()
+    if not await _wait_for_slot(semaphore):
+        raise ServiceBusyError(
+            "Server sedang sibuk memproses unggahan lain. Coba lagi dalam beberapa saat."
+        )
+    try:
+        return await _create_job(
+            request=request,
+            response=response,
+            db=db,
+            user=user,
+            tool_id=tool_id,
+            uploads=uploads,
+            raw_options=raw_options,
+        )
+    finally:
+        semaphore.release()

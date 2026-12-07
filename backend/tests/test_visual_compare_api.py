@@ -48,6 +48,20 @@ def test_compare_pdf_to_word_job(client):
     assert again.json()["pages"] == body["pages"]
 
 
+def test_comparison_images_expire_with_the_job(client):
+    created = upload(client, "pdf-to-word", [("expire.pdf", make_pdf())]).json()
+    detail = client.get(f"/api/v1/conversions/{created['id']}").json()
+    body = client.get(detail["compare_url"]).json()
+    image_url = body["pages"][0]["original_url"]
+    assert client.get(image_url).status_code == 200
+
+    _set_status(created["id"], expires_at=datetime.now(timezone.utc) - timedelta(minutes=1))
+
+    expired = client.get(image_url)
+    assert expired.status_code == 410, expired.text
+    assert expired.json()["error"]["code"] == "expired"
+
+
 def test_compare_unsupported_output_reports_reason(client):
     created = upload(client, "extract-text", [("notes.pdf", make_pdf())]).json()
     detail = client.get(f"/api/v1/conversions/{created['id']}").json()

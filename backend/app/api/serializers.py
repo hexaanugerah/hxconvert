@@ -137,6 +137,14 @@ RENDERABLE_OUTPUTS = {"pdf", "docx", "xlsx", "pptx"}
 def _compare_url(job: ConversionJob, downloadable: bool) -> str | None:
     if not downloadable or job.zip_path or job.batch_results_json:
         return None
+    # A tool that merges several inputs into one document has no single source
+    # to compare page by page, so the comparison endpoint would only report
+    # "not available".
+    from app.services.registry import TOOLS_BY_ID
+
+    tool = TOOLS_BY_ID.get(job.tool)
+    if tool is not None and tool.multiple:
+        return None
     if job.input_format not in RENDERABLE_INPUTS:
         return None
     if job.output_format not in RENDERABLE_OUTPUTS:
@@ -149,9 +157,13 @@ def job_to_out(job: ConversionJob) -> ConversionJobOut:
     pages = [_page_out(job, page) for page in _load_pages(job.pages_json)]
     page_count = job.page_count if job.page_count and job.page_count > 0 else (len(pages) or None)
     batch_results = _load_batch_results(job.batch_results_json)
+    # Each successful batch file is stored individually, even when the combined
+    # ZIP was refused for being too large. Those downloads must not depend on a
+    # primary output_path that such a job does not have.
+    batch_downloadable = job.status == "completed" and not _is_expired(job)
     for result in batch_results:
         if (
-            downloadable
+            batch_downloadable
             and result.get("success")
             and result.get("output_filename")
         ):

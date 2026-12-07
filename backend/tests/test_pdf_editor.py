@@ -23,6 +23,20 @@ def _download(client, job: dict) -> bytes:
     return response.content
 
 
+def test_oversized_edit_payload_is_rejected_clearly(client):
+    # The option used to be truncated at 200k characters, which produced invalid
+    # JSON and a confusing error instead of a size message.
+    response = upload(
+        client,
+        "edit-pdf",
+        [("doc.pdf", make_pdf())],
+        {"edits": "x" * 200_500},
+    )
+
+    assert response.status_code == 422, response.text
+    assert "terlalu besar" in response.json()["error"]["message"]
+
+
 def test_edit_pdf_adds_text_image_shape_and_replaces_text(client):
     import fitz
 

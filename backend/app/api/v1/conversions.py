@@ -15,7 +15,7 @@ from app.api.serializers import job_to_out, page_preview_file
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.errors import ExpiredError, ForbiddenError, NotFoundError, ValidationAppError
-from app.core.rate_limit import enforce_rate_limit
+from app.core.rate_limit import client_fingerprint, client_ip, enforce_rate_limit
 from app.core.security import get_optional_user
 from app.core.storage import (
     OUTPUT_DIR,
@@ -34,6 +34,7 @@ from app.repositories.conversions import (
     identity_usage_since,
     job_stats,
     list_jobs,
+    queue_position,
 )
 from app.schemas.conversion import (
     ComparisonOut,
@@ -43,9 +44,10 @@ from app.schemas.conversion import (
     ConversionStatsOut,
     UsageOut,
 )
+from app.services import result_cache
 from app.services.job_compare import build_comparison, page_image
-from app.services.job_creation import create_job
-from app.workers.runner import run_conversion_job
+from app.services.job_creation import create_job, enforce_daily_quota
+from app.workers.dispatcher import run_queued_job
 
 router = APIRouter(prefix="/conversions", tags=["conversions"])
 
@@ -119,7 +121,7 @@ async def create_conversion(
         uploads=files,
         raw_options=_parse_options(options),
     )
-    background_tasks.add_task(run_conversion_job, job.id)
+    background_tasks.add_task(run_queued_job, job.id)
     return job_to_out(job)
 
 
@@ -156,17 +158,22 @@ def history(
 
 @router.get("/stats", response_model=ConversionStatsOut)
 def stats(
+    request: Request,
     identity: tuple[str | None, str | None] = Depends(current_identity),
     db: Session = Depends(get_db),
 ):
     user_id, guest_id = identity
     summary = job_stats(db, user_id=user_id, guest_id=guest_id)
     recent_items, _ = list_jobs(db, user_id=user_id, guest_id=guest_id, page=1, page_size=5)
+    # Guest usage is quota-limited per address as well, so report the same
+    # number that is enforced; otherwise a guest who clears cookies sees a
+    # fresh allowance while the quota is already spent.
     used_jobs, used_bytes = identity_usage_since(
         db,
         user_id=user_id,
         guest_id=guest_id,
         since=utcnow() - timedelta(hours=24),
+        client_hash=None if user_id else client_fingerprint(client_ip(request)),
     )
     finished = summary["completed"] + summary["failed"]
     return ConversionStatsOut(
@@ -180,8 +187,13 @@ def stats(
 
 
 @router.get("/{job_id}", response_model=ConversionJobOut)
-def get_conversion(job: ConversionJob = Depends(owned_job)):
-    return job_to_out(job)
+def get_conversion(
+    job: ConversionJob = Depends(owned_job), db: Session = Depends(get_db)
+):
+    payload = job_to_out(job)
+    # Only the detail view pays for the queue count; the lists do not need it.
+    payload.queue_position = queue_position(db, job)
+    return payload
 
 
 @router.get("/{job_id}/download")
@@ -410,8 +422,15 @@ def comparison_image(
     page_number: int,
     kind: str,
     job: ConversionJob = Depends(owned_job),
+    db: Session = Depends(get_db),
 ):
     """Serve one cached comparison image: original, result or difference."""
+    if job.status == "expired" or _expiry_passed(job):
+        if job.status != "expired":
+            job.status = "expired"
+            db.commit()
+        remove_job_files(job.id)
+        raise ExpiredError("Gambar perbandingan sudah kedaluwarsa. Silakan konversi ulang.")
     path = page_image(job.id, page_number, kind)
     if path is None:
         raise NotFoundError("Gambar perbandingan tidak tersedia untuk halaman ini.")
@@ -451,6 +470,7 @@ def retry_conversion(
     background_tasks: BackgroundTasks,
     job: ConversionJob = Depends(owned_job),
     db: Session = Depends(get_db),
+    _rate=Depends(enforce_rate_limit),
 ):
     """Queue a failed or cancelled job again from its retained uploads."""
     if job.status not in {"failed", "cancelled"}:
@@ -464,6 +484,18 @@ def retry_conversion(
             "Berkas sumber sudah dihapus karena hasilnya kedaluwarsa. Unggah ulang berkas "
             "untuk mencoba lagi."
         )
+
+    # A retry re-runs the converter without uploading anything new. It must not
+    # become a way around the daily quota or the per-IP rate limit: the job's
+    # own run and every earlier retry are already counted by the usage query,
+    # and this request passes through the same limiter as a new conversion.
+    enforce_daily_quota(
+        db,
+        user_id=job.user_id,
+        guest_id=job.guest_id,
+        registered=job.user_id is not None,
+        client_hash=job.client_hash,
+    )
 
     job.status = "queued"
     job.stage = "queued"
@@ -487,7 +519,7 @@ def retry_conversion(
     db.commit()
     db.refresh(job)
 
-    background_tasks.add_task(run_conversion_job, job.id)
+    background_tasks.add_task(run_queued_job, job.id)
     return job_to_out(job)
 
 
@@ -496,8 +528,12 @@ def delete_conversion(
     job: ConversionJob = Depends(owned_job),
     db: Session = Depends(get_db),
 ):
+    cache_key = job.cache_key
     remove_job_files(job.id)
     delete_job(db, job)
+    # The content-hash cache copy is a second copy of the same result; a job the
+    # owner deleted must not stay downloadable-on-disk through it.
+    result_cache.remove(cache_key)
     return Response(status_code=204)
 
 
@@ -508,8 +544,11 @@ def clear_history(
 ):
     user_id, guest_id = identity
     jobs = list(db.scalars(select(ConversionJob).where(identity_filter(user_id, guest_id))).all())
+    cache_keys = [job.cache_key for job in jobs if job.cache_key]
     for job in jobs:
         remove_job_files(job.id)
         db.delete(job)
     db.commit()
+    for cache_key in cache_keys:
+        result_cache.remove(cache_key)
     return {"deleted": len(jobs)}

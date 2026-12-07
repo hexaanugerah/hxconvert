@@ -545,7 +545,9 @@ def create_batch_zip(
         )
         members.append(
             (
-                "laporan-konversi.txt",
+                # A converted file may legitimately be called
+                # laporan-konversi.txt; keep the archive entries unique.
+                _unique_name("laporan-konversi.txt", used_files),
                 None,
                 "\n".join(report_lines).encode("utf-8"),
                 None,

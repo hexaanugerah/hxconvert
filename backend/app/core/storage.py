@@ -186,6 +186,26 @@ def _office_kind(path: Path) -> str | None:
     return None
 
 
+async def read_upload_limited(
+    upload: UploadFile, limit_bytes: int, *, message: str | None = None
+) -> bytes:
+    """Read an upload into memory, refusing to buffer past ``limit_bytes``.
+
+    The editor endpoints hand the bytes straight to PyMuPDF or python-docx, so
+    the file has to be materialised; this keeps an oversized body from being
+    read past the configured maximum first.
+    """
+    buffer = bytearray()
+    while chunk := await upload.read(1024 * 1024):
+        buffer.extend(chunk)
+        if len(buffer) > limit_bytes:
+            raise FileTooLargeError(
+                message or f"File exceeds the {settings.max_upload_mb} MB limit.",
+                details={"filename": sanitize_filename(upload.filename)},
+            )
+    return bytes(buffer)
+
+
 async def save_upload(upload: UploadFile, destination: Path) -> tuple[int, str]:
     """Stream an upload to disk while enforcing the configured size limit.
 

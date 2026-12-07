@@ -16,6 +16,10 @@ class ConversionJob(Base):
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
     )
     guest_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    # Keyed hash of the caller's address for anonymous jobs. The daily quota is
+    # counted against it too, because clearing the guest cookie issues a new
+    # guest id and would otherwise reset the quota.
+    client_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
 
     tool: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -41,6 +45,9 @@ class ConversionJob(Base):
     batch_results_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     options_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Result-cache entry this job created or reused. Deleting or expiring the
+    # job drops that entry, so a deleted result does not survive on disk.
+    cache_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     warnings_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pages_json: Mapped[str | None] = mapped_column(Text, nullable=True)

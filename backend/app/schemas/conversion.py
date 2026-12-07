@@ -17,6 +17,8 @@ class ConversionJobOut(BaseModel):
     stage: str | None = None
     file_size: int
     output_filename: str | None = None
+    # Set only while the job is waiting for a free conversion slot.
+    queue_position: int | None = None
     output_size: int | None = None
     error_message: str | None = None
     warnings: list[str] = []

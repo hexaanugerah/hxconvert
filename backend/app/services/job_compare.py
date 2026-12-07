@@ -49,6 +49,10 @@ _render_handlers = {
 
 _locks_guard = threading.Lock()
 _locks: dict[str, threading.Lock] = {}
+# One lock per job is only needed while that job is compared. Keep a generous
+# ceiling and drop idle locks above it so a long-lived process does not keep one
+# entry per job ever converted.
+_MAX_LOCKS = 256
 
 
 class ComparisonUnavailable(Exception):
@@ -58,6 +62,16 @@ class ComparisonUnavailable(Exception):
 def _lock_for(job_id: str) -> threading.Lock:
     with _locks_guard:
         return _locks.setdefault(job_id, threading.Lock())
+
+
+def _prune_locks() -> None:
+    """Forget locks nobody holds (call before taking one)."""
+    with _locks_guard:
+        if len(_locks) <= _MAX_LOCKS:
+            return
+        for job_id, lock in list(_locks.items()):
+            if not lock.locked():
+                _locks.pop(job_id, None)
 
 
 def compare_dir(job_id: str) -> Path:
@@ -167,6 +181,7 @@ def _summary(job: ConversionJob, report, *, original_name: str, result_name: str
 
 def build_comparison(job: ConversionJob) -> dict:
     """Return the cached comparison or compute, cache and return a new one."""
+    _prune_locks()
     with _lock_for(job.id):
         cached = load_summary(job.id)
         if cached:

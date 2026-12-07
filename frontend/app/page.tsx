@@ -90,7 +90,7 @@ const FAQ = [
   {
     question: "Berapa lama berkas saya disimpan?",
     answer:
-      "Berkas masukan dihapus setelah pekerjaan selesai. Berkas hasil disimpan sesuai masa berlaku yang tertera pada halaman konversi dan dihapus otomatis oleh proses pembersihan server.",
+      "Berkas masukan dan hasil konversi disimpan sementara sesuai masa berlaku yang tertera pada halaman konversi, lalu dihapus otomatis oleh proses pembersihan server. Unggahan disimpan sampai saat itu agar pekerjaan dapat dicoba ulang dan dibandingkan dengan hasilnya.",
   },
   {
     question: "Apakah saya harus membuat akun?",

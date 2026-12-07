@@ -27,9 +27,20 @@ export function fetchMe() {
   return apiFetch<User>("/api/v1/auth/me");
 }
 
-export function updateProfile(payload: { name?: string; email?: string }) {
+export function updateProfile(payload: {
+  name?: string;
+  email?: string;
+  current_password?: string;
+}) {
   return apiFetch<User>("/api/v1/auth/me", {
     method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteAccount(payload: { password: string }) {
+  return apiFetch<void>("/api/v1/auth/me", {
+    method: "DELETE",
     body: JSON.stringify(payload),
   });
 }

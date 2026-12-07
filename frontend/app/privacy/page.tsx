@@ -10,7 +10,7 @@ export default function PrivacyPage() {
   return (
     <div className="container max-w-3xl py-12">
       <h1 className="text-3xl font-semibold tracking-tight">Kebijakan privasi</h1>
-      <p className="mt-2 text-sm text-muted-foreground">Terakhir diperbarui: 22 Oktober 2026</p>
+      <p className="mt-2 text-sm text-muted-foreground">Terakhir diperbarui: 7 Desember 2026</p>
 
       <div className="prose-doc mt-8">
         <h2>1. Prinsip utama</h2>
@@ -23,8 +23,11 @@ export default function PrivacyPage() {
         <h2>2. Data yang disimpan</h2>
         <ul>
           <li>Metadata pekerjaan: nama berkas asli, format, ukuran, alat, status, dan waktu.</li>
-          <li>Berkas masukan sementara di penyimpanan server, dihapus setelah pekerjaan selesai.</li>
+          <li>Berkas masukan sementara di penyimpanan server, dihapus otomatis saat masa berlaku pekerjaan berakhir.</li>
           <li>Berkas hasil konversi, disimpan sampai masa berlaku berakhir lalu dihapus otomatis.</li>
+          <li>
+            Cache hasil konversi berbasis isi berkas (bawaan 6 jam), agar unggahan yang sama tidak diproses ulang.
+          </li>
           <li>Untuk akun: nama, email, hash kata sandi, dan waktu pembuatan akun.</li>
           <li>Untuk pengguna anonim: pengenal sesi acak dalam cookie, bukan alamat IP atau identitas lain.</li>
         </ul>
@@ -32,8 +35,11 @@ export default function PrivacyPage() {
         <h2>3. Masa penyimpanan</h2>
         <p>
           Berkas hasil dapat diunduh selama masa berlaku yang ditampilkan di halaman konversi (bawaan 24 jam).
-          Pembersih terjadwal menghapus berkas dan menandai pekerjaan sebagai kedaluwarsa. Anda juga dapat
-          menghapus pekerjaan atau seluruh riwayat kapan saja dari halaman Riwayat dan Pengaturan.
+          Pembersih terjadwal menghapus berkas dan menandai pekerjaan sebagai kedaluwarsa. Hasil yang identik dengan
+          konversi sebelumnya juga disimpan di cache berbasis isi berkas selama 6 jam agar konversi berikutnya lebih
+          cepat; entri cache ikut dihapus saat pekerjaannya dihapus atau kedaluwarsa. Anda juga dapat menghapus
+          pekerjaan atau seluruh riwayat kapan saja dari halaman Riwayat dan Pengaturan, dan penghapusan berlaku
+          segera, bukan menunggu pembersih terjadwal.
         </p>
 
         <h2>4. Keamanan</h2>
@@ -63,16 +69,36 @@ export default function PrivacyPage() {
           <li>Menghapus seluruh riwayat melalui Riwayat atau Pengaturan.</li>
           <li>Memperbarui nama dan email akun melalui Pengaturan.</li>
           <li>Mengganti kata sandi kapan saja.</li>
+          <li>Menghapus akun beserta seluruh riwayat, berkas, dan hasil cache-nya melalui Pengaturan.</li>
         </ul>
 
-        <h2>7. Layanan eksternal</h2>
+        <h2>7. Menghapus akun</h2>
+        <p>
+          Tombol <strong>Hapus akun</strong> tersedia di{" "}
+          <Link href="/settings" className="text-primary hover:underline">Pengaturan</Link> pada bagian{" "}
+          <strong>Data &amp; privasi</strong>, dan wajib dikonfirmasi dengan kata sandi Anda. Setelah dikonfirmasi,
+          server menghapus secara permanen:
+        </p>
+        <ul>
+          <li>akun beserta nama, email, dan hash kata sandi;</li>
+          <li>seluruh metadata pekerjaan milik akun, termasuk riwayat konversi;</li>
+          <li>berkas masukan, berkas hasil, dan berkas sementara di penyimpanan server;</li>
+          <li>salinan hasil di cache konversi berbasis isi berkas, bila ada.</li>
+        </ul>
+        <p>
+          Tidak ada masa tenggang dan tindakan ini tidak dapat dibatalkan: begitu berhasil, berkas sudah tidak ada
+          di server dan tautan unduhan lama tidak berlaku lagi. Riwayat tamu yang tidak pernah diklaim saat Anda
+          masuk tetap milik identitas tamu di peramban tersebut dan dapat dihapus dari halaman Riwayat.
+        </p>
+
+        <h2>8. Layanan eksternal</h2>
         <p>
           Backend menggunakan pustaka sumber terbuka (PyMuPDF, pdfplumber, python-docx, openpyxl, python-pptx,
           Pillow) dan dapat memakai LibreOffice/Tesseract bila dipasang oleh administrator server. Layanan ini
           berjalan di infrastruktur yang sama dan tidak mengirim dokumen ke internet.
         </p>
 
-        <h2>8. Kontak</h2>
+        <h2>9. Kontak</h2>
         <p>
           Karena HXconvertX adalah aplikasi yang dijalankan sendiri, pertanyaan privasi ditujukan kepada
           pengelola server tempat Anda menggunakan aplikasi ini.

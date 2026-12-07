@@ -17,7 +17,8 @@ from app.core.error_handlers import register_exception_handlers
 from app.schemas.conversion import HealthOut
 from app.services.batch_conversion import warm_cpu_pool
 from app.services.capabilities import capabilities_snapshot
-from app.workers.runner import cleanup_expired_jobs, cleanup_loop
+from app.workers.dispatcher import dispatch_loop
+from app.workers.runner import cleanup_expired_jobs, cleanup_loop, recover_stale_jobs
 
 logging.basicConfig(
     level=logging.INFO,
@@ -34,10 +35,16 @@ async def lifespan(app: FastAPI):
 
     Base.metadata.create_all(bind=engine)
     try:
+        # A worker that died with the previous process left its job behind.
+        await asyncio.to_thread(recover_stale_jobs)
         await asyncio.to_thread(cleanup_expired_jobs)
     except Exception:  # pragma: no cover
         logger.exception("Initial expiry cleanup failed")
-    task = asyncio.create_task(cleanup_loop())
+    tasks = [asyncio.create_task(cleanup_loop())]
+    # Tests drive the dispatcher helpers directly: a polling loop would race with
+    # the jobs they deliberately leave queued.
+    if settings.environment != "test":
+        tasks.append(asyncio.create_task(dispatch_loop()))
     # Warm the conversion workers before accepting requests so the first
     # batch does not pay their spawn/import cost while a user waits. Tests
     # skip this: each test builds its own client and does not need a pool.
@@ -55,9 +62,11 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 app = FastAPI(

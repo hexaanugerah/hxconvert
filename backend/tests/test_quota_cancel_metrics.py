@@ -30,8 +30,8 @@ def _set_status(job_id: str, **fields) -> None:
 
 
 def test_guest_daily_job_quota(client, monkeypatch):
-    # Guest identity is shared by all anonymous tests, so allow one more job
-    # than the usage already recorded in this run.
+    # Anonymous usage is counted per address, and all anonymous tests share the
+    # TestClient address, so allow one more job than the usage already recorded.
     baseline = client.get("/api/v1/conversions/stats").json()["used_jobs_24h"]
     monkeypatch.setattr(settings, "guest_daily_job_quota", baseline + 1)
 
@@ -67,7 +67,9 @@ def test_registered_user_daily_job_quota(client, monkeypatch):
 
 def test_daily_megabyte_quota(client, monkeypatch):
     monkeypatch.setattr(settings, "daily_megabyte_quota", 1)
-    monkeypatch.setattr(settings, "guest_daily_job_quota", 100)
+    # Leave the job count out of the way: this test covers the size quota.
+    baseline = client.get("/api/v1/conversions/stats").json()["used_jobs_24h"]
+    monkeypatch.setattr(settings, "guest_daily_job_quota", baseline + 1)
 
     blocked = upload(client, "txt-to-pdf", [("big.txt", b"a" * (1536 * 1024))])
     assert blocked.status_code == 429
@@ -158,6 +160,50 @@ def test_retry_reruns_failed_job(client):
     assert detail["error_message"] is None
     assert detail["download_url"]
     assert client.get(f"/api/v1/conversions/{created['id']}/download").status_code == 200
+
+
+def test_retry_blocked_when_daily_quota_is_reached(client, monkeypatch):
+    # The guest quota counts earlier jobs from this address too (conftest.py),
+    # so leave room for exactly this one upload.
+    baseline = client.get("/api/v1/conversions/stats").json()["used_jobs_24h"]
+    monkeypatch.setattr(settings, "guest_daily_job_quota", baseline + 1)
+
+    created = upload(
+        client,
+        "protect-pdf",
+        [("retry-quota.pdf", make_pdf())],
+        options={"password": ""},
+    ).json()
+    assert client.get(f"/api/v1/conversions/{created['id']}").json()["status"] == "failed"
+
+    response = client.post(f"/api/v1/conversions/{created['id']}/retry")
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == "rate_limited"
+    assert "Kuota harian" in response.json()["error"]["message"]
+
+
+def test_each_retry_consumes_a_quota_slot(client, monkeypatch):
+    # A retry re-runs the converter, so it must count as usage: with room for
+    # two runs on top of the usage already recorded, the initial failed job plus
+    # one retry exhausts it.
+    baseline = client.get("/api/v1/conversions/stats").json()["used_jobs_24h"]
+    monkeypatch.setattr(settings, "guest_daily_job_quota", baseline + 2)
+
+    created = upload(
+        client,
+        "protect-pdf",
+        [("retry-counts.pdf", make_pdf())],
+        options={"password": ""},
+    ).json()
+    assert client.get(f"/api/v1/conversions/{created['id']}").json()["status"] == "failed"
+
+    first_retry = client.post(f"/api/v1/conversions/{created['id']}/retry")
+    assert first_retry.status_code == 202, first_retry.text
+    assert client.get(f"/api/v1/conversions/{created['id']}").json()["status"] == "failed"
+
+    second_retry = client.post(f"/api/v1/conversions/{created['id']}/retry")
+    assert second_retry.status_code == 429
+    assert "Kuota harian" in second_retry.json()["error"]["message"]
 
 
 def test_retry_requires_retained_inputs(client):

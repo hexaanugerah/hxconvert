@@ -60,3 +60,10 @@ class FileTooLargeError(AppError):
 class RateLimitError(AppError):
     status_code = 429
     code = "rate_limited"
+
+
+class ServiceBusyError(AppError):
+    """This worker is already saturated; the client should retry shortly."""
+
+    status_code = 503
+    code = "server_busy"

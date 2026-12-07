@@ -110,6 +110,17 @@ export default function HistoryPage() {
     }
   }
 
+  async function handleFileDownload(job: ConversionJob, url: string, filename: string) {
+    setDownloadingId(job.id);
+    try {
+      await downloadJobFile(url, filename);
+    } catch (error) {
+      toast.error("Unduhan berkas gagal", { description: (error as Error).message });
+    } finally {
+      setDownloadingId(null);
+    }
+  }
+
   const data = historyQuery.data;
   const totalPages = data ? Math.max(1, Math.ceil(data.total / PAGE_SIZE)) : 1;
 
@@ -215,6 +226,11 @@ export default function HistoryPage() {
                         <p className="truncate text-xs text-muted-foreground">
                           {job.output_filename ? `→ ${job.output_filename}` : job.error_message ?? ""}
                         </p>
+                        <BatchDownloads
+                          job={job}
+                          downloading={downloadingId === job.id}
+                          onDownload={handleFileDownload}
+                        />
                       </td>
                       <td className="px-4 py-3 text-muted-foreground">
                         {toolLabels.get(job.tool) ?? titleCase(job.tool)}
@@ -267,6 +283,11 @@ export default function HistoryPage() {
                     <JobStatusBadge status={job.status} />
                   </div>
                   {job.error_message && <p className="mt-2 text-xs text-destructive">{job.error_message}</p>}
+                  <BatchDownloads
+                    job={job}
+                    downloading={downloadingId === job.id}
+                    onDownload={handleFileDownload}
+                  />
                   <div className="mt-3 flex flex-wrap gap-2">
                     {job.status === "completed" && job.download_url && (
                       <Button size="sm" onClick={() => void handleDownload(job)} disabled={downloadingId === job.id}>
@@ -350,5 +371,50 @@ export default function HistoryPage() {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+function BatchDownloads({
+  job,
+  downloading,
+  onDownload,
+}: {
+  job: ConversionJob;
+  downloading: boolean;
+  onDownload: (job: ConversionJob, url: string, filename: string) => void;
+}) {
+  const files = (job.batch_results ?? []).filter(
+    (result) => result.success && result.download_url,
+  );
+  // A ZIP (or a single combined result) is covered by the main download button.
+  // When the archive was refused for its size, the stored per-file copies are
+  // the only way to retrieve the results, so list them here.
+  if (job.download_url || files.length === 0) return null;
+  return (
+    <details className="mt-2 rounded-md border border-dashed px-2 py-1 text-xs">
+      <summary className="cursor-pointer text-muted-foreground">
+        Unduh per berkas ({files.length})
+      </summary>
+      <ul className="mt-1 space-y-1">
+        {files.map((result) => (
+          <li key={result.index}>
+            <button
+              type="button"
+              className="max-w-full truncate text-left text-primary hover:underline disabled:opacity-50"
+              disabled={downloading}
+              onClick={() =>
+                onDownload(
+                  job,
+                  result.download_url as string,
+                  result.output_filename || result.original_name,
+                )
+              }
+            >
+              {result.output_filename ?? result.original_name}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }

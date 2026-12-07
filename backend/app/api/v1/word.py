@@ -19,7 +19,7 @@ from fastapi.responses import Response
 from app.core.config import settings
 from app.core.errors import ConversionError, UnsupportedFormatError, ValidationAppError
 from app.core.rate_limit import enforce_rate_limit
-from app.core.storage import extension_of
+from app.core.storage import extension_of, read_upload_limited
 
 router = APIRouter(prefix="/word", tags=["word editor"])
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -31,12 +31,11 @@ MAX_TEXT_CHARS = 1_000_000
 async def _read_docx(upload: UploadFile) -> tuple[bytes, str]:
     if extension_of(upload.filename) != ".docx":
         raise UnsupportedFormatError("Editor Word menerima berkas .docx.")
-    data = await upload.read()
-    limit = settings.max_upload_mb * 1024 * 1024
-    if len(data) > limit:
-        raise ValidationAppError(
-            f"Berkas melebihi batas {settings.max_upload_mb} MB."
-        )
+    data = await read_upload_limited(
+        upload,
+        settings.max_upload_mb * 1024 * 1024,
+        message=f"Berkas melebihi batas {settings.max_upload_mb} MB.",
+    )
     if not data:
         raise ValidationAppError("Berkas Word kosong.")
     return data, Path(upload.filename or "dokumen.docx").name

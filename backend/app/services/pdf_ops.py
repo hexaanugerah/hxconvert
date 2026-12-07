@@ -170,6 +170,7 @@ def extract_text(ctx: ConversionContext) -> ConversionResult:
     doc = _open_pdf(ctx.input)
     chunks: list[str] = []
     empty_pages: list[int] = []
+    ocr_failed_pages: list[int] = []
     try:
         for index, page in enumerate(doc):
             text = page.get_text("text").strip()
@@ -179,6 +180,7 @@ def extract_text(ctx: ConversionContext) -> ConversionResult:
                         text = ocr_pdf_page(page, str(ctx.options.get("language", "eng")))
                     except Exception:
                         text = ""
+                        ocr_failed_pages.append(index + 1)
                 if not text:
                     empty_pages.append(index + 1)
             chunks.append(f"--- Page {index + 1} ---\n{text}")
@@ -188,6 +190,12 @@ def extract_text(ctx: ConversionContext) -> ConversionResult:
     output = ctx.workdir / "extracted-text.txt"
     output.write_text("\n\n".join(chunks), encoding="utf-8")
     warnings = []
+    if ocr_failed_pages:
+        warnings.append(
+            "OCR dicoba tetapi gagal pada halaman "
+            + ", ".join(str(page) for page in ocr_failed_pages[:20])
+            + ". Halaman tersebut tidak menghasilkan teks."
+        )
     if empty_pages:
         warnings.append(
             "Tidak ada lapisan teks pada halaman "
@@ -722,6 +730,10 @@ def compare_pdfs(ctx: ConversionContext) -> ConversionResult:
         raise ValidationAppError("Pilih tepat dua berkas PDF untuk dibandingkan.")
     first = _open_pdf(pdf_inputs[0])
     second = _open_pdf(pdf_inputs[1])
+    # Keep the counts before closing: neither document's page_count may be read
+    # after close(), and the final verdict needs them.
+    first_page_count = first.page_count
+    second_page_count = second.page_count
     warnings: list[str] = []
     render_dpi = 96
     comparisons: list[dict] = []
@@ -735,10 +747,18 @@ def compare_pdfs(ctx: ConversionContext) -> ConversionResult:
         if second.page_count > compared:
             only_second = list(range(compared + 1, second.page_count + 1))
         for index in range(compared):
-            pix_a = first[index].get_pixmap(dpi=render_dpi, colorspace=fitz.csGRAY, alpha=False)
-            pix_b = second[index].get_pixmap(dpi=render_dpi, colorspace=fitz.csGRAY, alpha=False)
-            image_a = Image.frombytes("L", (pix_a.width, pix_a.height), pix_a.samples)
-            image_b = Image.frombytes("L", (pix_b.width, pix_b.height), pix_b.samples)
+            # Render each page once in colour and derive the grey version with
+            # Pillow: rendering a third pixmap per page just for the highlight
+            # image tripled the render cost of a comparison.
+            pix_a = first[index].get_pixmap(dpi=render_dpi, alpha=False)
+            pix_b = second[index].get_pixmap(dpi=render_dpi, alpha=False)
+            color_a = Image.frombytes(
+                "RGB", (pix_a.width, pix_a.height), pix_a.samples
+            )
+            image_a = color_a.convert("L")
+            image_b = Image.frombytes(
+                "RGB", (pix_b.width, pix_b.height), pix_b.samples
+            ).convert("L")
             if image_b.size != image_a.size:
                 image_b = image_b.resize(image_a.size, Image.LANCZOS)
             difference = ImageChops.difference(image_a, image_b)
@@ -749,11 +769,6 @@ def compare_pdfs(ctx: ConversionContext) -> ConversionResult:
             ratio = changed_pixels / total if total else 0.0
             if ratio >= 0.001:
                 changed_pages.append(index + 1)
-            color_a = Image.frombytes(
-                "RGB",
-                (pix_a.width, pix_a.height),
-                first[index].get_pixmap(dpi=render_dpi, alpha=False).samples,
-            )
             highlight = Image.new("RGB", color_a.size, (255, 40, 40))
             color_a.paste(highlight, mask=mask)
             buffer = io.BytesIO()
@@ -856,7 +871,7 @@ def compare_pdfs(ctx: ConversionContext) -> ConversionResult:
     finally:
         report.close()
 
-    if not changed_pages and first.page_count == second.page_count:
+    if not changed_pages and first_page_count == second_page_count:
         warnings.append("Kedua dokumen tampak identik secara visual pada semua halaman.")
     else:
         warnings.append(

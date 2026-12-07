@@ -21,6 +21,16 @@ os.environ.update(
         "STORAGE_DIR": str(_TEST_ROOT / "storage"),
         "SECRET_KEY": "test-secret-key-not-for-production-use",
         "RATE_LIMIT_PER_MINUTE": "10000",
+        # Anonymous usage is counted per client address as well, and every test
+        # shares the TestClient address, so the default guest quota would block
+        # the suite partway through. Tests that cover quotas set their own
+        # limit relative to the usage already recorded.
+        "GUEST_DAILY_JOB_QUOTA": "0",
+        # Tests share one database and several leave a job in ``processing`` on
+        # purpose (cancel is cooperative), so the running-conversion limit would
+        # queue later uploads instead of running them inline. The limit has its
+        # own tests, which set it explicitly.
+        "MAX_CONCURRENT_CONVERSIONS": "0",
         "ALLOW_ANONYMOUS": "true",
         "RESULT_TTL_HOURS": "1",
         "CLEANUP_INTERVAL_MINUTES": "60",

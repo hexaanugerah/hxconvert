@@ -16,6 +16,7 @@ interface AuthState {
   login: (email: string, password: string) => Promise<User>;
   register: (name: string, email: string, password: string) => Promise<User>;
   logout: () => Promise<void>;
+  removeAccount: (password: string) => Promise<void>;
   setUser: (user: User | null) => void;
   refresh: () => Promise<void>;
 }
@@ -60,6 +61,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       setToken(null);
       set({ user: null, status: "anonymous" });
     }
+  },
+
+  // The backend deletes the jobs, files and cached results; only the local
+  // session is left to clear once the call succeeded.
+  removeAccount: async (password) => {
+    await authService.deleteAccount({ password });
+    setToken(null);
+    set({ user: null, status: "anonymous" });
   },
 
   setUser: (user) => set({ user, status: user ? "authenticated" : "anonymous" }),

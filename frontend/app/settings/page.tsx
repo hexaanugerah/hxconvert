@@ -2,7 +2,7 @@
 
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Loader2, LogOut, Monitor, Moon, ShieldAlert, Sun, Trash2, UserRound } from "lucide-react";
+import { Loader2, LogOut, Monitor, Moon, ShieldAlert, Sun, Trash2, UserRound, UserX } from "lucide-react";
 import { useTheme } from "next-themes";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -31,6 +31,9 @@ import { useAuthStore } from "@/store/auth";
 const profileSchema = z.object({
   name: z.string().min(2, "Nama minimal 2 karakter.").max(80, "Nama terlalu panjang."),
   email: z.string().email("Alamat email tidak valid."),
+  // Only required when the sign-in address changes; the backend rejects an
+  // email change without it.
+  current_password: z.string().max(128, "Kata sandi terlalu panjang.").optional(),
 });
 
 const passwordSchema = z
@@ -52,16 +55,18 @@ type ProfileValues = z.infer<typeof profileSchema>;
 type PasswordValues = z.infer<typeof passwordSchema>;
 
 export default function SettingsPage() {
-  const { user, status, setUser, logout } = useAuthStore();
+  const { user, status, setUser, logout, removeAccount } = useAuthStore();
   const queryClient = useQueryClient();
   const router = useRouter();
   const { theme, setTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deletePassword, setDeletePassword] = useState("");
 
   const profileForm = useForm<ProfileValues>({
     resolver: zodResolver(profileSchema),
-    defaultValues: { name: "", email: "" },
+    defaultValues: { name: "", email: "", current_password: "" },
   });
   const passwordForm = useForm<PasswordValues>({
     resolver: zodResolver(passwordSchema),
@@ -74,7 +79,12 @@ export default function SettingsPage() {
   }, [user, profileForm]);
 
   const profileMutation = useMutation({
-    mutationFn: (values: ProfileValues) => updateProfile(values),
+    mutationFn: (values: ProfileValues) =>
+      updateProfile({
+        name: values.name,
+        email: values.email,
+        current_password: values.current_password?.trim() || undefined,
+      }),
     onSuccess: (updated) => {
       setUser(updated);
       toast.success("Profil diperbarui.");
@@ -100,6 +110,19 @@ export default function SettingsPage() {
       void queryClient.invalidateQueries();
     },
     onError: (error: Error) => toast.error("Gagal menghapus riwayat", { description: error.message }),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (password: string) => removeAccount(password),
+    onSuccess: () => {
+      setDeleteOpen(false);
+      setDeletePassword("");
+      void queryClient.clear();
+      toast.success("Akun beserta seluruh riwayat konversinya dihapus.");
+      router.push("/");
+    },
+    onError: (error: Error) =>
+      toast.error("Gagal menghapus akun", { description: error.message }),
   });
 
   async function handleLogout() {
@@ -167,6 +190,24 @@ export default function SettingsPage() {
                   <Input id="email" type="email" {...profileForm.register("email")} aria-invalid={Boolean(profileForm.formState.errors.email)} />
                   {profileForm.formState.errors.email && (
                     <p className="text-xs text-destructive">{profileForm.formState.errors.email.message}</p>
+                  )}
+                </div>
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label htmlFor="profile_password">Kata sandi saat ini</Label>
+                  <Input
+                    id="profile_password"
+                    type="password"
+                    autoComplete="current-password"
+                    placeholder="Wajib diisi jika email diubah"
+                    {...profileForm.register("current_password")}
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    Diperlukan hanya saat mengganti alamat email.
+                  </p>
+                  {profileForm.formState.errors.current_password && (
+                    <p className="text-xs text-destructive">
+                      {profileForm.formState.errors.current_password.message}
+                    </p>
                   )}
                 </div>
                 <div className="sm:col-span-2">
@@ -257,7 +298,7 @@ export default function SettingsPage() {
             <ShieldAlert className="h-4 w-4 text-destructive" /> Data & privasi
           </CardTitle>
           <CardDescription>
-            Berkas masukan dihapus setelah konversi. Hasil disimpan sementara dan dihapus otomatis oleh server.
+            Berkas masukan dan hasil konversi disimpan sementara dan dihapus otomatis oleh server saat masa simpan berakhir.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-wrap gap-3">
@@ -272,8 +313,66 @@ export default function SettingsPage() {
           <Button variant="link" asChild>
             <Link href="/privacy">Baca kebijakan privasi</Link>
           </Button>
+          {user && (
+            // Outlined like the other danger-zone action: the solid red button
+            // belongs in the confirmation dialog, not next to "clear history".
+            <Button
+              variant="outline"
+              className="text-destructive"
+              onClick={() => setDeleteOpen(true)}
+            >
+              <UserX className="h-4 w-4" /> Hapus akun
+            </Button>
+          )}
         </CardContent>
       </Card>
+
+      <Dialog
+        open={deleteOpen}
+        onOpenChange={(open) => {
+          setDeleteOpen(open);
+          if (!open) {
+            setDeletePassword("");
+            deleteMutation.reset();
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Hapus akun?</DialogTitle>
+            <DialogDescription>
+              Akun, seluruh riwayat konversi, berkas masukan, dan berkas hasil Anda akan dihapus permanen.
+              Tindakan ini tidak dapat dibatalkan.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1.5">
+            <Label htmlFor="delete_password">Kata sandi</Label>
+            <Input
+              id="delete_password"
+              type="password"
+              autoComplete="current-password"
+              value={deletePassword}
+              onChange={(event) => setDeletePassword(event.target.value)}
+            />
+            <p className="text-xs text-muted-foreground">
+              Masukkan kata sandi untuk memastikan ini Anda.
+            </p>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleteOpen(false)}>
+              Batal
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={() => deleteMutation.mutate(deletePassword)}
+              disabled={deleteMutation.isPending || deletePassword.length === 0}
+            >
+              {deleteMutation.isPending && <Loader2 className="h-4 w-4 animate-spin" />}
+              Hapus akun permanen
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={clearOpen} onOpenChange={setClearOpen}>
         <DialogContent>

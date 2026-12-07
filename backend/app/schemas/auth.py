@@ -44,6 +44,10 @@ class LoginRequest(BaseModel):
 class UpdateProfileRequest(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=80)
     email: EmailStr | None = None
+    # Required only when the email address changes: the stored password proves
+    # the session owner is the account holder and not someone who walked up to
+    # an unlocked browser.
+    current_password: str | None = Field(default=None, max_length=128)
 
     @field_validator("email")
     @classmethod
@@ -54,6 +58,12 @@ class UpdateProfileRequest(BaseModel):
     @classmethod
     def _clean_name(cls, value: str | None) -> str | None:
         return " ".join(value.split()) if value else value
+
+
+class DeleteAccountRequest(BaseModel):
+    # Deleting an account is irreversible, so the session alone is not enough
+    # proof: the account holder must confirm with the password.
+    password: str = Field(min_length=1, max_length=128)
 
 
 class ChangePasswordRequest(BaseModel):

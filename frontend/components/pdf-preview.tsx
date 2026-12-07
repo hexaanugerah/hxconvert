@@ -81,6 +81,10 @@ export function PdfPreview({ file }: { file: File }) {
         // Lazy rendering: pages are queued only while their placeholder is on
         // screen; off-screen pages keep a lightweight placeholder.
         const visiblePages = new Set<number>();
+        // Lazy rendering only starts once the observer is attached. Before that
+        // (and when IntersectionObserver is unavailable) every page is queued,
+        // which keeps the eager behaviour instead of stalling.
+        let lazyEnabled = false;
         if (typeof IntersectionObserver === "undefined") {
           // No observer support: behave like the old eager renderer.
           for (const pageNumber of pageStatuses.keys()) visiblePages.add(pageNumber);
@@ -170,7 +174,7 @@ export function PdfPreview({ file }: { file: File }) {
             while (!cancelled && inFlight() < PREVIEW_CONCURRENCY) {
               const next = Array.from(pageStatuses.entries()).find(
                 ([pageNumber, status]) =>
-                  status === "pending" && (visiblePages.has(pageNumber) || visiblePages.size === 0),
+                  status === "pending" && (!lazyEnabled || visiblePages.has(pageNumber)),
               )?.[0];
               if (!next) break;
               visiblePages.delete(next);
@@ -210,6 +214,7 @@ export function PdfPreview({ file }: { file: File }) {
             if (elements && elements.length >= total) {
               elements.forEach((element) => observer.observe(element));
               observerStarted = true;
+              lazyEnabled = true;
               return;
             }
             attempts += 1;

@@ -100,6 +100,22 @@ def store(key: str, source_result: Path, meta: dict) -> Path | None:
         return None
 
 
+def remove(key: str | None) -> None:
+    """Drop one cache entry when its job is deleted or expires.
+
+    The entry belongs to the content, not to a single job, so another job that
+    was served from it keeps its own copy of the result; it only loses future
+    reuse. Losing a cache hit is the safe side of leaving a deleted result on
+    disk. Never raises.
+    """
+    if not key:
+        return
+    try:
+        shutil.rmtree(_entry_dir(key), ignore_errors=True)
+    except OSError:  # pragma: no cover - cache cleanup must not break requests
+        pass
+
+
 def purge_expired() -> int:
     """Delete cache entries older than the configured lifetime."""
     deadline = settings.result_cache_hours * 3600

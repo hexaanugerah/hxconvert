@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import uuid
 import zipfile
 
 import fitz
@@ -145,6 +146,25 @@ def test_compare_pdf_report(client):
     report.close()
 
 
+def test_compare_identical_pdfs_succeeds(client):
+    # Regression: the verdict used to read page_count after both documents were
+    # closed, so comparing two visually identical PDFs failed the whole job.
+    original = make_pdf()
+
+    job = _completed(
+        client,
+        upload(client, "compare-pdf", [("a.pdf", original), ("b.pdf", original)], {}),
+    )
+
+    assert any("identik" in warning.lower() for warning in job["warnings"])
+    report = fitz.open(stream=_download(client, job), filetype="pdf")
+    try:
+        assert "Laporan Perbandingan PDF" in report[0].get_text()
+        assert report.page_count >= 2
+    finally:
+        report.close()
+
+
 def test_image_tools(client):
     png = make_png("COMPRESS ME")
     job = _completed(
@@ -215,6 +235,102 @@ def test_batch_partial_failure_keeps_zip_and_report(client):
     payload = client.get(first["download_url"])
     assert payload.status_code == 200
     assert payload.content.startswith(b"PK")
+
+
+def test_batch_without_zip_exposes_per_file_downloads(client, monkeypatch):
+    # When the combined archive exceeds ZIP_SKIP_MB it is not built, but every
+    # successful file is still stored and must remain downloadable on its own.
+    from app.services import batch_conversion
+
+    monkeypatch.setattr(batch_conversion, "ZIP_SKIP_MB", 0)
+    job = _completed(
+        client,
+        upload(
+            client,
+            "txt-to-pdf",
+            [("one.txt", b"first document"), ("two.txt", b"second document")],
+            {},
+        ),
+    )
+
+    assert not job["has_zip"]
+    assert job["download_url"] is None
+    assert any("ZIP tidak dibuat" in warning for warning in job["warnings"])
+    assert len(job["batch_results"]) == 2
+    for result in job["batch_results"]:
+        assert result["success"]
+        assert result["download_url"]
+        payload = client.get(result["download_url"])
+        assert payload.status_code == 200, payload.text
+        assert payload.content.startswith(b"%PDF")
+
+
+def test_multi_input_tools_report_one_result(client):
+    # Regression: merge/signature used to emit one "successful file" per input
+    # with download links that always answered 410, and a compare URL whose
+    # endpoint could only say "not available".
+    job = _completed(
+        client,
+        upload(
+            client,
+            "merge-pdf",
+            [("a.pdf", make_pdf("First")), ("b.pdf", make_pdf("Second"))],
+            {},
+        ),
+    )
+
+    assert job["batch_results"] == []
+    assert job["compare_url"] is None
+    payload = client.get(job["download_url"])
+    assert payload.status_code == 200, payload.text
+    assert payload.content.startswith(b"%PDF")
+
+
+def test_compress_image_without_gain_stays_decodable(client):
+    # A BMP that cannot be compressed further used to be returned as BMP bytes
+    # under a .png name, which no browser can decode.
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2), (10, 20, 30)).save(buffer, format="BMP")
+    job = _completed(
+        client,
+        upload(client, "compress-image", [("tiny.bmp", buffer.getvalue())], {"quality": 75}),
+    )
+
+    assert job["output_filename"].endswith(".png")
+    payload = client.get(job["download_url"])
+    assert payload.content.startswith(b"\x89PNG")
+    with Image.open(io.BytesIO(payload.content)) as opened:
+        opened.load()
+
+
+def test_cached_result_is_named_after_current_upload(client):
+    # The result cache is keyed by content, not filename. A hit must still name
+    # the result after the file this job uploaded, never the first job's name.
+    body = f"cache filename check {uuid.uuid4().hex}".encode()
+
+    first = _completed(client, upload(client, "txt-to-pdf", [("first-client.txt", body)], {}))
+    second = _completed(client, upload(client, "txt-to-pdf", [("second-client.txt", body)], {}))
+
+    # Prove the second job really was served from the cache.
+    from sqlalchemy import select
+
+    from app.core.database import SessionLocal
+    from app.models.conversion import ConversionLog
+
+    with SessionLocal() as db:
+        messages = list(
+            db.scalars(
+                select(ConversionLog.message).where(
+                    ConversionLog.conversion_job_id == second["id"]
+                )
+            )
+        )
+    assert any("cached" in message.lower() for message in messages)
+
+    assert first["output_filename"] == "first-client.pdf"
+    assert second["output_filename"] == "second-client.pdf"
 
 
 def test_batch_single_success_has_no_zip(client):

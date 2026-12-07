@@ -33,12 +33,31 @@ _last_soffice_activity = 0.0
 def _soffice_is_warm() -> bool:
     return (time.monotonic() - _last_soffice_activity) < _SOFFICE_WARM_WINDOW_SECONDS
 
+def _default_worker_count() -> int:
+    """Workers used when ``CONVERSION_WORKERS`` is auto (0).
+
+    Mirrors ``batch_conversion._worker_count``: half the cores, capped at six,
+    so a batch of documents is not silently converted one file at a time just
+    because the operator left the setting on auto.
+    """
+    cores = os.cpu_count() or 2
+    return max(1, min(6, max(2, cores // 2)))
+
+
+def _configured_workers() -> int:
+    """Concurrent converter sessions implied by the current configuration."""
+    configured = int(settings.conversion_workers or 0)
+    if configured > 0:
+        return max(1, min(configured, os.cpu_count() or 2))
+    return _default_worker_count()
+
+
 # Reusing profiles avoids LibreOffice's first-start cost (font cache creation,
 # ~1-2 s) on every conversion. One profile per potential concurrent worker,
 # guarded by a lock, keeps parallel headless runs from fighting over the same
 # user installation. Cross-process access is avoided by construction: all
 # conversions in this app run inside one process.
-_PROFILE_COUNT = min(4, max(1, (settings.conversion_workers or 1)))
+_PROFILE_COUNT = min(4, _configured_workers())
 _pool_lock = threading.Lock()
 _profile_locks: list[threading.Lock] | None = None
 
@@ -162,7 +181,7 @@ def _session_count(file_count: int, max_sessions: int | None = None) -> int:
     """How many heavy converter sessions a batch should run at once."""
     configured = max_sessions
     if configured is None:
-        configured = max(1, int(settings.conversion_workers or 1))
+        configured = _configured_workers()
     if configured <= 1 or file_count <= 1:
         return 1
     # No point in more sessions than files; keep the box usable by not

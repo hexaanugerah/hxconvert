@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -145,6 +146,82 @@ def test_layout_mode_keeps_raster_jpx_and_vector_visuals(client, rich_pdf_bytes)
         assert "Vector chart" in pdf_text
     finally:
         pdf.close()
+
+
+def test_editable_mode_embeds_jpeg_source_unchanged(client):
+    """A JPEG in the PDF goes into the DOCX byte for byte.
+
+    Re-encoding it as PNG kept the pixels but made the file several times
+    larger and cost ~115 ms per image, so the editable path now passes the
+    stream through. Normalisation still applies to formats Word cannot read.
+    """
+    import fitz
+
+    photo = _image_bytes((500, 320), (200, 60, 20), fmt="JPEG", text="PHOTO")
+    document = fitz.open()
+    page = document.new_page(width=595, height=842)
+    page.insert_text((50, 55), "JPEG photo document", fontsize=16)
+    page.insert_image(fitz.Rect(50, 80, 350, 272), stream=photo)
+    pdf_bytes = document.tobytes()
+    document.close()
+
+    job = _job(
+        client,
+        upload(
+            client,
+            "pdf-to-word",
+            [("photo.pdf", pdf_bytes)],
+            options={"mode": "editable", "ocr": "never"},
+        ),
+    )
+    content = _download(client, job)
+
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        media = [name for name in archive.namelist() if name.startswith("word/media/")]
+        assert len(media) == 1
+        assert media[0].endswith(".jpe") or media[0].endswith(".jpg")
+        assert archive.read(media[0]) == photo
+
+    from docx import Document
+
+    output = Document(io.BytesIO(content))
+    text = "\n".join(paragraph.text for paragraph in output.paragraphs)
+    assert "JPEG photo document" in text
+
+
+def test_page_analysis_flags_table_rules_only_when_lines_exist():
+    """Only pages that draw lines/rectangles can contain a pdfplumber table."""
+    import fitz
+
+    from app.services import pdf_to_docx
+
+    document = fitz.open()
+    photo_page = document.new_page(width=595, height=842)
+    photo_page.insert_image(
+        fitz.Rect(50, 80, 350, 272),
+        stream=_image_bytes((500, 320), (30, 120, 60), fmt="JPEG", text="PHOTO"),
+    )
+    table_page = document.new_page(width=595, height=842)
+    table_page.insert_text((50, 55), "Form", fontsize=14)
+    for y in (90, 130, 170):
+        table_page.draw_line(fitz.Point(50, y), fitz.Point(540, y))
+    for x in (50, 300, 540):
+        table_page.draw_line(fitz.Point(x, 90), fitz.Point(x, 170))
+    table_page.insert_text((60, 115), "Label", fontsize=11)
+    table_page.insert_text((310, 115), "Value", fontsize=11)
+
+    infos = pdf_to_docx._analyze_pages(document)
+    document.close()
+
+    assert infos[0].has_table_rules is False
+    assert infos[1].has_table_rules is True
+    # The photo page is still analysed, it just skips the table parser.
+    source = pdf_to_docx._TableSource(Path("unused.pdf"))
+    try:
+        assert source.collect(0, has_table_rules=False) == []
+    finally:
+        if source._pdf is not None:
+            source._pdf.close()
 
 
 def test_editable_mode_transcodes_jpx_image(client):

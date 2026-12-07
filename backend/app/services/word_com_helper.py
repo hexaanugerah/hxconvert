@@ -15,6 +15,7 @@ apartment state never leaks into the API worker threads.
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -23,9 +24,43 @@ WD_EXPORT_OPTIMIZE_FOR_PRINT = 1
 MSO_AUTOMATION_SECURITY_FORCE_DISABLE = 3
 
 
+def _reset_broken_gen_py_cache() -> bool:
+    """Remove half-written pywin32 wrappers so they are generated again.
+
+    An interrupted ``makepy`` run leaves a typelib package without the
+    ``__init__.py`` that defines ``CLSIDToClassMap`` / ``CLSIDToPackageMap``.
+    Every later import of that package then fails with ``AttributeError:
+    module 'win32com.gen_py.<typelib>' has no attribute 'CLSIDTo...'`` even
+    though Word itself is healthy. Detecting that before dispatch is cheaper
+    than a failed conversion, and only damaged typelibs are regenerated.
+    """
+    try:
+        import win32com.client.gencache as gencache
+
+        if gencache.is_readonly:
+            return False
+        root = Path(gencache.GetGeneratePath())
+    except Exception:  # pragma: no cover - pywin32 not usable
+        return False
+
+    removed = False
+    for entry in root.iterdir():
+        if not entry.is_dir() or entry.name.startswith("__"):
+            continue
+        try:
+            init = (entry / "__init__.py").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            init = ""
+        if "CLSIDToClassMap" not in init or "CLSIDToPackageMap" not in init:
+            shutil.rmtree(entry, ignore_errors=True)
+            removed = True
+    return removed
+
+
 def _create_app():
     import win32com.client
 
+    _reset_broken_gen_py_cache()
     app = win32com.client.DispatchEx("Word.Application")
     app.Visible = False
     app.DisplayAlerts = 0

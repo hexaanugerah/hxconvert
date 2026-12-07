@@ -6,6 +6,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.errors import ConflictError, ValidationAppError
 from app.core.rate_limit import enforce_rate_limit
+from app.core.storage import remove_job_files
 from app.core.security import (
     ACCESS_COOKIE,
     GUEST_COOKIE,
@@ -19,16 +20,26 @@ from app.core.security import (
 )
 from app.models.conversion import ConversionJob
 from app.models.user import User
+from app.repositories.conversions import delete_job
 from app.schemas.auth import (
     AuthResponse,
     ChangePasswordRequest,
+    DeleteAccountRequest,
     LoginRequest,
     RegisterRequest,
     UpdateProfileRequest,
     UserOut,
 )
+from app.services.result_cache import remove as remove_cached_result
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+# bcrypt hash of a throwaway value. Verifying against it when the email does not
+# exist keeps the failed-login response time the same as a wrong password, so
+# accounts cannot be enumerated by timing.
+_TIMING_EQUALISER_HASH = (
+    "$2b$12$ErHigJBY8fGlE4RdunUo6uREOGTNj2e8GnwqxlC5jVhXe66TXsfQu"
+)
 
 
 def _set_auth_cookie(response: Response, token: str) -> None:
@@ -83,7 +94,10 @@ def login(
     _rate=Depends(enforce_rate_limit),
 ):
     user = db.scalar(select(User).where(User.email == payload.email))
-    if user is None or not verify_password(payload.password, user.password_hash):
+    if user is None:
+        verify_password(payload.password, _TIMING_EQUALISER_HASH)
+        raise AuthError("Email or password is incorrect.")
+    if not verify_password(payload.password, user.password_hash):
         raise AuthError("Email or password is incorrect.")
     _claim_guest_jobs(db, request, user)
     token = create_access_token(user.id)
@@ -110,7 +124,17 @@ def update_profile(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if payload.email and payload.email != user.email:
+    changing_email = bool(payload.email and payload.email != user.email)
+    if changing_email:
+        # Changing the sign-in address is as sensitive as changing the password,
+        # so the current password must be supplied. A missing or wrong password
+        # is rejected before any other work happens.
+        if not payload.current_password or not verify_password(
+            payload.current_password, user.password_hash
+        ):
+            raise AuthError(
+                "Masukkan kata sandi saat ini yang benar untuk mengubah email."
+            )
         existing = db.scalar(select(User).where(User.email == payload.email, User.id != user.id))
         if existing:
             raise ConflictError("That email is already in use.")
@@ -122,6 +146,38 @@ def update_profile(
     db.commit()
     db.refresh(user)
     return UserOut.model_validate(user)
+
+
+@router.delete("/me", status_code=204)
+def delete_account(
+    payload: DeleteAccountRequest,
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete the account and everything it owns.
+
+    Dropping the user row alone would leave the conversions behind: the foreign
+    key cascades remove the job rows but not their files on disk, and the
+    content-hash cache is keyed by content rather than by owner, so the deleted
+    account's result would still be served to whoever uploads the same file.
+    """
+    if not verify_password(payload.password, user.password_hash):
+        raise AuthError("Your password is incorrect.")
+    jobs = list(db.scalars(select(ConversionJob).where(ConversionJob.user_id == user.id)).all())
+    cache_keys = [job.cache_key for job in jobs if job.cache_key]
+    for job in jobs:
+        remove_job_files(job.id)
+        delete_job(db, job)
+    db.commit()
+    db.delete(user)
+    db.commit()
+    for cache_key in cache_keys:
+        remove_cached_result(cache_key)
+    response.delete_cookie(ACCESS_COOKIE, path="/")
+    response.delete_cookie(GUEST_COOKIE, path="/")
+    response.status_code = 204
+    return response
 
 
 @router.post("/change-password", status_code=204)

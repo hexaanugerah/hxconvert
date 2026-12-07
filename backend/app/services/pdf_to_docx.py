@@ -150,6 +150,10 @@ class PageInfo:
     significant_vector: bool
     complex_table: bool = False
     design_page: bool = False
+    # Whether the page draws any line or rectangle. pdfplumber only builds
+    # tables out of ruling lines and rectangle edges, so a page without them
+    # can be skipped by the table detector entirely (see _TableSource.collect).
+    has_table_rules: bool = False
     cls: str = field(default="")
 
 
@@ -373,8 +377,14 @@ def _analyze_pages(doc: fitz.Document) -> list[PageInfo]:
         dominant_image = largest_image_area >= page_area * 0.65 and largest_image_area > 0
 
         significant_vector = False
+        has_table_rules = False
         drawings = page.get_drawings()
         for drawing in drawings:
+            if not has_table_rules:
+                for item in drawing.get("items", []):
+                    if item and item[0] in ("l", "re"):
+                        has_table_rules = True
+                        break
             drawing_rect = fitz.Rect(drawing["rect"])
             if drawing_rect.width >= 24 and drawing_rect.height >= 24:
                 fill = drawing.get("fill")
@@ -404,6 +414,7 @@ def _analyze_pages(doc: fitz.Document) -> list[PageInfo]:
                 significant_vector=significant_vector,
                 complex_table=complex_table,
                 design_page=design_page,
+                has_table_rules=has_table_rules,
                 cls=_classify(
                     page_area,
                     text_length,
@@ -1803,7 +1814,9 @@ def _convert_editable(
             tables: list[DetectedTable] = []
             if keep_tables:
                 try:
-                    tables = tables_source.collect(page_index)
+                    tables = tables_source.collect(
+                        page_index, info.has_table_rules
+                    )
                 except Exception:
                     warnings.append(
                         f"Tabel pada halaman {page_index + 1} tidak dapat dianalisis."
@@ -2129,9 +2142,17 @@ class _TableSource:
         self._fitz = document
         self._owns_fitz = document is None
 
-    def collect(self, page_index: int) -> list[DetectedTable]:
+    def collect(
+        self, page_index: int, has_table_rules: bool = True
+    ) -> list[DetectedTable]:
         import pdfplumber
 
+        if not has_table_rules:
+            # pdfplumber's default ("lines") strategy finds tables only between
+            # ruling lines and rectangle edges. Parsing a page that draws none
+            # returns nothing but still costs ~170 ms per page, which dominated
+            # the editable path for photo/scan pages.
+            return []
         if self._pdf is None:
             self._pdf = pdfplumber.open(str(self.path))
         if page_index >= len(self._pdf.pages):
@@ -3504,6 +3525,30 @@ def _png_stream(image: Image.Image) -> io.BytesIO:
     return buffer
 
 
+def _jpeg_passthrough(data: bytes) -> io.BytesIO | None:
+    """Return the original JPEG bytes when Word can embed them as they are.
+
+    Decoding a page photo and re-encoding it as PNG costs ~115 ms per image and
+    makes the DOCX several times larger, which also slows down the ZIP
+download. Word reads JPEG natively and the decoded pixels are identical
+    (nothing is re-compressed here), so the only thing that changes is the
+    container. Images that need normalising — CMYK/YCCK, an EXIF rotation, or a
+    soft mask — return None and keep the old PNG path.
+    """
+    try:
+        with Image.open(io.BytesIO(data)) as probe:
+            if probe.format != "JPEG" or probe.mode not in ("RGB", "L"):
+                return None
+            try:
+                if probe.getexif().get(274, 1) != 1:
+                    return None
+            except Exception:
+                return None
+    except Exception:
+        return None
+    return io.BytesIO(data)
+
+
 def _prepare_image(
     data: bytes,
     block: dict,
@@ -3518,13 +3563,17 @@ def _prepare_image(
     only accepts PNG/JPEG/GIF/BMP/TIFF, so those images are normalised here.
     """
     angle = _image_rotation(block)
+    mask = block.get("mask") if isinstance(block, dict) else None
+    if not angle and not mask:
+        passthrough = _jpeg_passthrough(data)
+        if passthrough is not None:
+            return passthrough
     try:
         with Image.open(io.BytesIO(data)) as opened:
             opened.load()
             image = ImageOps.exif_transpose(opened)
             if angle:
                 image = image.rotate(-angle, expand=True)
-            mask = block.get("mask") if isinstance(block, dict) else None
             if mask:
                 # PDF transparency lives in a separate soft mask; without it
                 # the transparent area renders as solid black.

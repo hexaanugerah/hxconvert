@@ -17,6 +17,24 @@ def get_job(db: Session, job_id: str) -> ConversionJob | None:
     return db.get(ConversionJob, job_id)
 
 
+def queue_position(db: Session, job: ConversionJob) -> int | None:
+    """1-based place of a queued job, or None once it is no longer waiting.
+
+    Counts the queued work created before it, which is the same order the
+    dispatcher serves (oldest first), so the number the user sees matches when
+    the job will actually start.
+    """
+    if job.status != "queued":
+        return None
+    ahead = db.scalar(
+        select(func.count(ConversionJob.id)).where(
+            ConversionJob.status == "queued",
+            ConversionJob.created_at < job.created_at,
+        )
+    ) or 0
+    return ahead + 1
+
+
 def identity_filter(user_id: str | None, guest_id: str | None):
     if user_id:
         return ConversionJob.user_id == user_id
@@ -72,6 +90,25 @@ def list_jobs(
     return items, total
 
 
+def usage_identity_filter(user_id: str | None, guest_id: str | None, client_hash: str | None):
+    """Identity used for quota counting (not for history or ownership).
+
+    Anonymous usage is counted against the guest cookie *and* the address it
+    came from. Clearing cookies mints a new guest id, so counting the cookie
+    alone would hand out a fresh 24-hour quota on demand.
+    """
+    if user_id:
+        return ConversionJob.user_id == user_id
+    conditions = []
+    if guest_id:
+        conditions.append(ConversionJob.guest_id == guest_id)
+    if client_hash:
+        conditions.append(ConversionJob.client_hash == client_hash)
+    if not conditions:
+        return ConversionJob.id.is_(None)
+    return conditions[0] if len(conditions) == 1 else or_(*conditions)
+
+
 def identity_usage_since(
     db: Session,
     *,
@@ -79,20 +116,40 @@ def identity_usage_since(
     guest_id: str | None,
     since,
     exclude_job_id: str | None = None,
+    client_hash: str | None = None,
 ) -> tuple[int, int]:
-    """Number of jobs and total uploaded bytes for an identity since ``since``.
+    """Number of conversion runs and uploaded bytes for an identity since ``since``.
+
+    A retry runs the converter again without creating a new job, so retry
+    attempts recorded in the job log count as usage too. Without that, a failed
+    or cancelled job could be re-run indefinitely without ever consuming the
+    daily quota.
 
     ``exclude_job_id`` skips a job that is already in the session (the one being
     checked after its upload was written) so it does not count itself.
     """
-    conditions = [identity_filter(user_id, guest_id), ConversionJob.created_at >= since]
+    usage_identity = usage_identity_filter(user_id, guest_id, client_hash)
+    conditions = [usage_identity, ConversionJob.created_at >= since]
     if exclude_job_id:
         conditions.append(ConversionJob.id != exclude_job_id)
     jobs = db.scalar(select(func.count(ConversionJob.id)).where(*conditions)) or 0
     size = db.scalar(
         select(func.coalesce(func.sum(ConversionJob.file_size), 0)).where(*conditions)
     ) or 0
-    return int(jobs), int(size)
+
+    retry_conditions = [
+        usage_identity,
+        ConversionLog.created_at >= since,
+        ConversionLog.event_type == "retried",
+    ]
+    if exclude_job_id:
+        retry_conditions.append(ConversionJob.id != exclude_job_id)
+    retries = db.scalar(
+        select(func.count(ConversionLog.id))
+        .join(ConversionJob, ConversionLog.conversion_job_id == ConversionJob.id)
+        .where(*retry_conditions)
+    ) or 0
+    return int(jobs) + int(retries), int(size)
 
 
 def job_stats(db: Session, *, user_id: str | None, guest_id: str | None) -> dict:

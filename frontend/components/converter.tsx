@@ -47,11 +47,20 @@ const REQUIRED_OPTIONS: Record<string, string[]> = {
   "unlock-pdf": ["password"],
 };
 
+// Mirrors STALE_WORKER_MESSAGE in backend/app/workers/runner.py. Such a job keeps
+// its uploads, so retrying right away is the expected next step and earns the
+// primary button instead of the usual outlined one.
+const WORKER_STOPPED_PREFIX = "Konversi dihentikan karena proses worker berhenti";
+
+function stoppedByWorker(job: ConversionJob): boolean {
+  return job.status === "failed" && (job.error_message ?? "").startsWith(WORKER_STOPPED_PREFIX);
+}
+
 function stageLabel(stage: string | null | undefined, status: string): string {
   if (status === "queued") return "Dalam antrean";
   if (status === "processing") {
     if (stage === "packaging") return "Menyiapkan ZIP";
-    if (stage === "converting") return "Mengonversi";
+    if (stage === "converting") return "Memproses berkas";
     return "Memproses";
   }
   if (status === "completed") return "Selesai";
@@ -66,6 +75,14 @@ function defaultsFor(tool: Tool): Record<string, string | number | boolean> {
     result[option.name] = (option.default ?? "") as string | number | boolean;
   }
   return result;
+}
+
+function submitLabel(tool: Tool): string {
+  // Tools named "<input>-to-<output>" are conversions. Operations such as
+  // merge, split, rotate, watermark, or OCR already carry their own verb, so
+  // using the label avoids telling users they are "converting" a PDF they are
+  // actually merging.
+  return tool.id.includes("-to-") ? `Konversi ${tool.label}` : tool.label;
 }
 
 function terminal(status: string | undefined): boolean {
@@ -144,11 +161,11 @@ export function Converter({ toolId }: { toolId: string }) {
     if (!job) return;
     if (job.status === "completed" && notified.current !== job.id) {
       notified.current = job.id;
-      toast.success("Konversi selesai", { description: job.output_filename ?? undefined });
+      toast.success("Proses selesai", { description: job.output_filename ?? undefined });
     }
     if (job.status === "failed" && notified.current !== job.id) {
       notified.current = job.id;
-      toast.error("Konversi gagal", { description: job.error_message ?? undefined });
+      toast.error("Proses gagal", { description: job.error_message ?? undefined });
     }
   }, [job]);
 
@@ -177,7 +194,7 @@ export function Converter({ toolId }: { toolId: string }) {
     },
     onError: (error: Error) => {
       setFormError(error.message);
-      toast.error("Tidak dapat memulai konversi", { description: error.message });
+      toast.error("Tidak dapat memulai proses", { description: error.message });
     },
   });
 
@@ -409,9 +426,9 @@ export function Converter({ toolId }: { toolId: string }) {
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
                   <span className="grid h-6 w-6 place-items-center rounded-full bg-primary/10 text-xs font-semibold text-primary">2</span>
-                  Opsi konversi
+                  Pengaturan
                 </CardTitle>
-                <CardDescription>Pengaturan ini dikirim ke mesin konversi di backend.</CardDescription>
+                <CardDescription>Pengaturan ini dikirim ke server untuk diproses.</CardDescription>
               </CardHeader>
               <CardContent>
                 <div className="grid gap-4 sm:grid-cols-2">
@@ -465,7 +482,7 @@ export function Converter({ toolId }: { toolId: string }) {
                 disabled={!tool.available || busy || files.length === 0}
               >
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-                {busy ? "Memproses…" : `Konversi ke ${tool.output.toUpperCase()}`}
+                {busy ? "Memproses…" : submitLabel(tool)}
               </Button>
             </div>
           </form>
@@ -474,13 +491,13 @@ export function Converter({ toolId }: { toolId: string }) {
         <aside ref={statusCard} className="scroll-mt-20 space-y-4 lg:sticky lg:top-24">
           <Card>
             <CardHeader className="pb-3">
-              <CardTitle className="text-base">Status konversi</CardTitle>
+              <CardTitle className="text-base">Status pekerjaan</CardTitle>
             </CardHeader>
             <CardContent>
               {!jobId && !mutation.isPending && (
                 <div className="space-y-3 text-sm">
                   <div className="flex items-center gap-2 text-muted-foreground">
-                    <Info className="h-4 w-4" /> Unggah berkas lalu mulai konversi.
+                    <Info className="h-4 w-4" /> Unggah berkas lalu jalankan alat ini.
                   </div>
                   <dl className="space-y-2 rounded-lg bg-muted/40 p-3 text-xs">
                     <div className="flex justify-between gap-3">
@@ -522,7 +539,7 @@ export function Converter({ toolId }: { toolId: string }) {
               {jobId && !job && jobQuery.isError && (
                 <div className="space-y-3">
                   <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
-                    <p className="font-medium">Status konversi tidak dapat dimuat.</p>
+                    <p className="font-medium">Status pekerjaan tidak dapat dimuat.</p>
                     <p className="mt-1 text-xs">{(jobQuery.error as Error).message}</p>
                   </div>
                   <Button variant="outline" className="w-full" onClick={() => void jobQuery.refetch()}>
@@ -551,10 +568,18 @@ export function Converter({ toolId }: { toolId: string }) {
                       <p className="text-sm font-medium">
                         {stageLabel(job.stage, job.status)}
                       </p>
-                      <p className="text-sm text-muted-foreground">
-                        Berkas sedang diproses di server. Persentase tidak ditampilkan karena durasi
-                        setiap berkas berbeda dan tidak diukur sebelumnya.
-                      </p>
+                      {job.status === "queued" ? (
+                        <p className="text-sm text-muted-foreground">
+                          {job.queue_position
+                            ? `Posisi ke-${job.queue_position} dalam antrean. Konversi dimulai otomatis begitu ada slot kosong; halaman ini memperbarui sendiri.`
+                            : "Menunggu slot konversi kosong. Konversi dimulai otomatis; halaman ini memperbarui sendiri."}
+                        </p>
+                      ) : (
+                        <p className="text-sm text-muted-foreground">
+                          Berkas sedang diproses di server. Persentase tidak ditampilkan karena durasi
+                          setiap berkas berbeda dan tidak diukur sebelumnya.
+                        </p>
+                      )}
                     </div>
                   )}
 
@@ -630,7 +655,11 @@ export function Converter({ toolId }: { toolId: string }) {
                       <div className="space-y-2">
                         <Button className="w-full" onClick={() => void handleDownload()} disabled={downloading || !job.download_url}>
                           {downloading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
-                          {job.has_zip ? "Unduh Semua (ZIP)" : "Unduh hasil"}
+                          {job.has_zip
+                            ? "Unduh Semua (ZIP)"
+                            : job.download_url
+                              ? "Unduh hasil"
+                              : "Unduh berkas satu per satu di atas"}
                         </Button>
                         {job.compare_url && (
                           <Button variant="outline" className="w-full" asChild>
@@ -640,7 +669,7 @@ export function Converter({ toolId }: { toolId: string }) {
                           </Button>
                         )}
                         <Button variant="outline" className="w-full" onClick={reset}>
-                          <RotateCcw className="h-4 w-4" /> Konversi berkas lain
+                          <RotateCcw className="h-4 w-4" /> Proses berkas lain
                         </Button>
                       </div>
                     </div>
@@ -649,10 +678,20 @@ export function Converter({ toolId }: { toolId: string }) {
                   {job.status === "failed" && (
                     <div className="space-y-3">
                       <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
-                        {job.error_message ?? "Konversi gagal."}
+                        {job.error_message ?? "Proses gagal."}
                       </div>
-                      <Button variant="outline" className="w-full" onClick={() => { setJobId(null); mutation.mutate(); }}>
-                        <RotateCcw className="h-4 w-4" /> Coba lagi
+                      {stoppedByWorker(job) && (
+                        <p className="text-xs text-muted-foreground">
+                          Berkas pilihan Anda masih ada di halaman ini, jadi Anda bisa langsung mencoba lagi.
+                        </p>
+                      )}
+                      <Button
+                        variant={stoppedByWorker(job) ? "default" : "outline"}
+                        className="w-full"
+                        onClick={() => { setJobId(null); mutation.mutate(); }}
+                      >
+                        <RotateCcw className="h-4 w-4" />
+                        {stoppedByWorker(job) ? "Coba lagi sekarang" : "Coba lagi"}
                       </Button>
                       <Button variant="ghost" className="w-full" onClick={reset}>Pilih berkas lain</Button>
                     </div>
@@ -663,7 +702,7 @@ export function Converter({ toolId }: { toolId: string }) {
                       <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-sm">
                         Hasil sudah dihapus karena melewati masa penyimpanan.
                       </div>
-                      <Button variant="outline" className="w-full" onClick={reset}>Konversi ulang</Button>
+                      <Button variant="outline" className="w-full" onClick={reset}>Proses ulang</Button>
                     </div>
                   )}
 

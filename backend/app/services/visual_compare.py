@@ -123,22 +123,57 @@ def _png(image: Image.Image) -> bytes:
     return buffer.getvalue()
 
 
-def _best_offset(first: Image.Image, second: Image.Image) -> tuple[int, int]:
-    """Translation that best aligns ``second`` onto ``first``, in pixels."""
-    best = (0, 0)
-    best_score = ImageStat.Stat(ImageChops.difference(first, second)).mean[0]
-    for dx in range(-ALIGN_LIMIT, ALIGN_LIMIT + 1):
-        for dy in range(-ALIGN_LIMIT, ALIGN_LIMIT + 1):
-            if dx == 0 and dy == 0:
+def _offset_score(first: Image.Image, second: Image.Image, dx: int, dy: int) -> float:
+    """Mean absolute difference of the two pages after shifting by (dx, dy)."""
+    box_a, box_b = _overlap_boxes(first.size, dx, dy)
+    if box_a[2] <= box_a[0] or box_a[3] <= box_a[1]:
+        return float("inf")
+    return ImageStat.Stat(ImageChops.difference(first.crop(box_a), second.crop(box_b))).mean[0]
+
+
+def _search_offset(
+    first: Image.Image, second: Image.Image, limit: int, center: tuple[int, int] = (0, 0)
+) -> tuple[int, int]:
+    """Best (dx, dy) within ``limit`` pixels of ``center``."""
+    best = center
+    best_score = _offset_score(first, second, *center)
+    for dx in range(center[0] - limit, center[0] + limit + 1):
+        for dy in range(center[1] - limit, center[1] + limit + 1):
+            if dx == center[0] and dy == center[1]:
                 continue
-            box_a, box_b = _overlap_boxes(first.size, dx, dy)
-            score = ImageStat.Stat(
-                ImageChops.difference(first.crop(box_a), second.crop(box_b))
-            ).mean[0]
+            score = _offset_score(first, second, dx, dy)
             if score < best_score:
                 best_score = score
                 best = (dx, dy)
     return best
+
+
+def _best_offset(first: Image.Image, second: Image.Image) -> tuple[int, int]:
+    """Translation that best aligns ``second`` onto ``first``, in pixels.
+
+    Comparing every candidate offset on a full page made a 25-page comparison
+    take most of a minute. The coarse search therefore runs on a downscaled
+    pair and is refined around the coarse result at full resolution; the
+    reported offset is still exact to the pixel (within +/-1 px).
+    """
+    if first.size != second.size:
+        return (0, 0)
+    longest = max(first.size)
+    scale = max(1, min(longest // 400, ALIGN_LIMIT)) if longest > 800 else 1
+    if scale <= 1:
+        return _search_offset(first, second, ALIGN_LIMIT)
+
+    coarse = _search_offset(
+        first.reduce(scale), second.reduce(scale), max(1, ALIGN_LIMIT // scale)
+    )
+    dx, dy = _search_offset(
+        first, second, scale, (coarse[0] * scale, coarse[1] * scale)
+    )
+    # Refinement must not widen the documented alignment window.
+    return (
+        max(-ALIGN_LIMIT, min(ALIGN_LIMIT, dx)),
+        max(-ALIGN_LIMIT, min(ALIGN_LIMIT, dy)),
+    )
 
 
 def _overlap_boxes(

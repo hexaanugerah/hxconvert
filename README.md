@@ -170,6 +170,8 @@ Salin dari `backend/.env.example`. Variabel penting:
 | `RESULT_TTL_HOURS` | `24` | Masa simpan hasil sebelum dihapus. |
 | `CLEANUP_INTERVAL_MINUTES` | `15` | Interval pembersih berkas kedaluwarsa. |
 | `CONVERSION_TIMEOUT_SECONDS` | `180` | Batas waktu eksekusi konversi. |
+| `MAX_CONCURRENT_UPLOADS` | `3` | Jumlah unggahan yang diproses bersamaan per proses; permintaan berikutnya menunggu sebentar lalu ditolak `503` bila masih penuh. |
+| `MAX_CONCURRENT_CONVERSIONS` | `2` | Jumlah konversi yang benar-benar berjalan bersamaan; dihitung dari database sehingga batas berlaku lintas proses. Pekerjaan lain tetap `queued` dan dijalankan otomatis saat ada slot. `0` = tanpa batas. |
 | `PREVIEW_DPI` | `96` | DPI pratinjau halaman (terpisah dari kualitas unduhan). |
 | `PREVIEW_MAX_WIDTH` | `1400` | Lebar maksimum gambar pratinjau dalam piksel. |
 | `PREVIEW_MAX_PAGES` | `60` | Jumlah halaman maksimum yang dirender menjadi pratinjau per pekerjaan; halaman lain berstatus `pending`. |

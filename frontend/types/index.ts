@@ -87,6 +87,8 @@ export interface ConversionJob {
   file_size: number;
   output_filename?: string | null;
   output_size?: number | null;
+  /** 1-based place in the queue while the job waits for a free slot. */
+  queue_position?: number | null;
   error_message?: string | null;
   warnings: string[];
   options: Record<string, unknown>;
