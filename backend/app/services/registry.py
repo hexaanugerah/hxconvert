@@ -175,7 +175,7 @@ TOOLS: tuple[ToolSpec, ...] = (
                 name="page_breaks",
                 label="Pertahankan pemisah halaman",
                 type="checkbox",
-                default=False,
+                default=True,
                 hidden=True,
             ),
             ToolOption(

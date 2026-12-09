@@ -17,9 +17,9 @@ from tests.conftest import upload
 
 # Update both constants in the same commit that bumps ENGINE_VERSION in
 # app/services/result_cache.py.
-RECORDED_ENGINE_VERSION = "2026-12-09.1"
+RECORDED_ENGINE_VERSION = "2026-12-09.3"
 RECORDED_FINGERPRINTS = {
-    "editable": "3598a6afeb1cc3d90d3308fac56b1a582bcdc9c0bdcd5fbb191f1884205f0dd7",
+    "editable": "d96169cdf0fd2b3b8f40bed25ee38d9d8c293c707e8e198ad7d311e4c820a574",
     "layout": "84ddcb7c267ce7357b6a5f3a065282cd625d14abcd0189447965b1c6bdd40e96",
 }
 

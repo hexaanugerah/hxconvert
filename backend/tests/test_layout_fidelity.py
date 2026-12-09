@@ -198,6 +198,9 @@ def test_editable_mode_keeps_block_positions(client):
 
     title = paragraphs["Laporan Bulanan"]
     assert title.alignment == WD_ALIGN_PARAGRAPH.CENTER
+    # A regular 18 pt PDF title must not become bold just because it is a
+    # heading: Arial bold is wider, so every word after the first slides right.
+    assert title.runs[0].bold is not True
 
     date = paragraphs["9 Desember 2026"]
     assert date.alignment == WD_ALIGN_PARAGRAPH.RIGHT
@@ -219,6 +222,212 @@ def test_editable_mode_keeps_block_positions(client):
     after_gap = paragraphs["Paragraf setelah jeda vertikal besar."]
     assert after_gap.paragraph_format.space_before is not None
     assert after_gap.paragraph_format.space_before.pt > 100
+
+
+def test_editable_mode_keeps_colour_and_title_weight(client):
+    """A black regular title must stay black and regular, not blue/bold."""
+    import fitz
+
+    document = fitz.open()
+    page = document.new_page(width=595, height=842)
+    page.insert_text((56, 80), "Judul Reguler", fontsize=18, color=(0, 0, 0))
+    page.insert_text((56, 120), "Teks merah", fontsize=11, color=(1, 0, 0))
+    page.insert_text((56, 150), "Teks biasa hitam.", fontsize=11, color=(0, 0, 0))
+    pdf_bytes = document.tobytes()
+    document.close()
+
+    job = _job(
+        client,
+        upload(
+            client,
+            "pdf-to-word",
+            [("colour.pdf", pdf_bytes)],
+            options={"mode": "editable", "ocr": "never"},
+        ),
+    )
+    content = _download(client, job)
+
+    from docx import Document
+    from docx.shared import RGBColor
+
+    output = Document(io.BytesIO(content))
+    paragraphs = {p.text.strip(): p for p in output.paragraphs}
+    title = paragraphs["Judul Reguler"]
+    assert title.runs[0].bold is not True
+    assert title.runs[0].font.color.rgb == RGBColor(0, 0, 0)
+    assert paragraphs["Teks merah"].runs[0].font.color.rgb == RGBColor(255, 0, 0)
+
+
+def test_editable_mode_preserves_page_starts(client):
+    """Page 2 must start a new page and keep its own top offset."""
+    import fitz
+
+    document = fitz.open()
+    for page_no, top in ((1, 70), (2, 220)):
+        page = document.new_page(width=595, height=842)
+        page.insert_text((56, top), f"Halaman {page_no} judul", fontsize=18)
+        page.insert_text((56, top + 40), f"Isi halaman {page_no}.", fontsize=11)
+    pdf_bytes = document.tobytes()
+    document.close()
+
+    job = _job(
+        client,
+        upload(
+            client,
+            "pdf-to-word",
+            [("pages.pdf", pdf_bytes)],
+            options={"mode": "editable", "ocr": "never"},
+        ),
+    )
+    content = _download(client, job)
+
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    output = Document(io.BytesIO(content))
+    breaks = output.element.body.findall(".//" + qn("w:br"))
+    assert sum(1 for node in breaks if node.get(qn("w:type")) == "page") == 1
+
+    from app.services.capabilities import libreoffice_available, word_available
+
+    if not (word_available() or libreoffice_available()):
+        return
+    pdf_job = _job(
+        client, upload(client, "docx-to-pdf", [("pages.docx", content)])
+    )
+    rendered = fitz.open(stream=_download(client, pdf_job), filetype="pdf")
+    try:
+        assert rendered.page_count == 2
+        for page_index, expected in ((0, 50.65), (1, 200.65)):
+            words = [
+                w
+                for w in rendered[page_index].get_text("words")
+                if w[4] == "Halaman"
+            ]
+            assert words, f"page {page_index + 1} lost its heading"
+            assert abs(words[0][1] - expected) < 4.0, (
+                page_index + 1,
+                words[0][1],
+            )
+    finally:
+        rendered.close()
+
+
+def test_editable_mode_keeps_list_markers_and_table_columns(client):
+    """Lists stay normal paragraphs and table text keeps its source column."""
+    import fitz
+
+    document = fitz.open()
+    page = document.new_page(width=595, height=842)
+    page.insert_text((56, 70), "Daftar dan tabel", fontsize=18)
+    page.insert_text((56, 120), "1. Butir pertama", fontsize=11)
+    page.insert_text((56, 145), "2. Butir kedua", fontsize=11)
+    page.insert_text((56, 200), "Paragraf setelah daftar.", fontsize=11)
+    x0, x1 = 56, 539
+    for y in (260, 290, 320):
+        page.draw_line(fitz.Point(x0, y), fitz.Point(x1, y), color=(0, 0, 0))
+    for x in (x0, 296, x1):
+        page.draw_line(fitz.Point(x, 260), fitz.Point(x, 320), color=(0, 0, 0))
+    page.insert_text((62, 280), "Label", fontsize=10)
+    page.insert_text((302, 280), "Nilai", fontsize=10)
+    page.insert_text((62, 310), "Baris dua", fontsize=10)
+    page.insert_text((302, 310), "Isi", fontsize=10)
+    page.insert_text((56, 368), "Paragraf penutup.", fontsize=11)
+    pdf_bytes = document.tobytes()
+    document.close()
+
+    job = _job(
+        client,
+        upload(
+            client,
+            "pdf-to-word",
+            [("table.pdf", pdf_bytes)],
+            options={"mode": "editable", "ocr": "never"},
+        ),
+    )
+    content = _download(client, job)
+
+    from docx import Document
+
+    output = Document(io.BytesIO(content))
+    paragraphs = {p.text.strip(): p for p in output.paragraphs}
+    for text in ("1. Butir pertama", "2. Butir kedua"):
+        paragraph = paragraphs[text]
+        assert paragraph.style.name == "Normal"
+        assert paragraph.paragraph_format.space_before is not None
+    assert paragraphs["2. Butir kedua"].paragraph_format.space_before.pt > 5
+
+    from app.services.capabilities import libreoffice_available, word_available
+
+    if not (word_available() or libreoffice_available()):
+        return
+    pdf_job = _job(
+        client, upload(client, "docx-to-pdf", [("table.docx", content)])
+    )
+    rendered = fitz.open(stream=_download(client, pdf_job), filetype="pdf")
+    try:
+        words = {w[4]: w for w in rendered[0].get_text("words")}
+        assert abs(words["Label"][0] - 62.0) < 2.0
+        assert abs(words["Nilai"][0] - 302.0) < 2.0
+        assert abs(words["Label"][1] - 269.3) < 3.0
+        assert abs(words["Paragraf"][1] - 356.2) < 3.0
+    finally:
+        rendered.close()
+
+
+def test_editable_mode_keeps_side_by_side_images(client):
+    """Two images on the same line must not stack and push the text down."""
+    import fitz
+
+    document = fitz.open()
+    page = document.new_page(width=595, height=842)
+    page.insert_text((56, 70), "Judul dengan gambar", fontsize=18)
+    page.insert_image(
+        fitz.Rect(56, 100, 256, 200),
+        stream=_image_bytes((200, 100), (200, 60, 20)),
+    )
+    page.insert_image(
+        fitz.Rect(400, 100, 539, 170),
+        stream=_image_bytes((139, 70), (20, 80, 200)),
+    )
+    page.insert_text((56, 230), "Teks setelah gambar.", fontsize=11)
+    pdf_bytes = document.tobytes()
+    document.close()
+
+    job = _job(
+        client,
+        upload(
+            client,
+            "pdf-to-word",
+            [("images.pdf", pdf_bytes)],
+            options={"mode": "editable", "ocr": "never"},
+        ),
+    )
+    content = _download(client, job)
+
+    from app.services.capabilities import libreoffice_available, word_available
+
+    if not (word_available() or libreoffice_available()):
+        return
+    pdf_job = _job(
+        client, upload(client, "docx-to-pdf", [("images.docx", content)])
+    )
+    rendered = fitz.open(stream=_download(client, pdf_job), filetype="pdf")
+    try:
+        expected = [(56.0, 100.0, 256.0, 200.0), (400.0, 100.0, 539.0, 170.0)]
+        actual = sorted(
+            (tuple(round(v, 1) for v in info["bbox"])
+             for info in rendered[0].get_image_info()),
+            key=lambda box: box[0],
+        )
+        assert len(actual) == 2, actual
+        for want, got in zip(expected, actual):
+            for left, right in zip(want, got):
+                assert abs(left - right) < 2.5, (want, got)
+        words = {w[4]: w for w in rendered[0].get_text("words")}
+        assert abs(words["Teks"][1] - 218.2) < 3.0
+    finally:
+        rendered.close()
 
 
 def test_editable_mode_embeds_jpeg_source_unchanged(client):

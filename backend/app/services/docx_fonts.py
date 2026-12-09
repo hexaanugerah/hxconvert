@@ -287,6 +287,69 @@ def _match_faces(name: str, faces: list[_Face]) -> dict[str, _Face] | None:
 # PDF font names carry a six-letter subset prefix, e.g. "ABCDEF+SourceSansPro".
 SUBSET_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
 
+# The PDF base-14 faces are not embedded in the file, so there is nothing to
+# package. Naming Word's metric-compatible counterpart keeps the advance
+# widths (and therefore the line breaks) of the source instead of falling back
+# to Calibri, which is noticeably narrower. LibreOffice substitutes the same
+# families with Liberation Sans/Serif/Mono, which are also metric-compatible.
+_METRIC_ALIASES = {
+    "helvetica": "Arial",
+    "helveticabold": "Arial",
+    "helveticaoblique": "Arial",
+    "helveticaboldoblique": "Arial",
+    "arial": "Arial",
+    "arialbold": "Arial",
+    "arialitalic": "Arial",
+    "arialbolditalic": "Arial",
+    "arialmt": "Arial",
+    "arialboldmt": "Arial",
+    "arialitalicmt": "Arial",
+    "arialbolditalicmt": "Arial",
+    "timesroman": "Times New Roman",
+    "times": "Times New Roman",
+    "timesbold": "Times New Roman",
+    "timesitalic": "Times New Roman",
+    "timesbolditalic": "Times New Roman",
+    "timesnewroman": "Times New Roman",
+    "timesnewromanpsmt": "Times New Roman",
+    "timesnewromanpsboldmt": "Times New Roman",
+    "timesnewromanpsitalicmt": "Times New Roman",
+    "timesnewromanpsbolditalicmt": "Times New Roman",
+    "courier": "Courier New",
+    "courierbold": "Courier New",
+    "courieroblique": "Courier New",
+    "courierboldoblique": "Courier New",
+    "couriernew": "Courier New",
+    "couriernewpsmt": "Courier New",
+    "couriernewpsboldmt": "Courier New",
+    "couriernewpsitalicmt": "Courier New",
+    "couriernewpsbolditalicmt": "Courier New",
+}
+
+
+def _metric_alias(name: str) -> str | None:
+    """Word family with the same advance widths as a base-14 PDF face."""
+    return _METRIC_ALIASES.get(_key(name))
+
+
+# Height of one line in the Word face, as a multiple of the font size. These
+# differ from the PDF's own ascender/descender box (Helvetica reports 1.374),
+# and Word anchors an exact-height line at its baseline, so using the PDF box
+# as the line height pushed every substituted line down by 2-4 pt.
+_WORD_LINE_RATIOS = {
+    "Arial": 1.1273,
+    "Times New Roman": 1.1182,
+    "Courier New": 1.1455,
+}
+
+
+def word_line_height(family: str | None, size_pt: float) -> float | None:
+    """Line height of a Word family at ``size_pt``, or None when unknown."""
+    if not family or size_pt <= 0:
+        return None
+    ratio = _WORD_LINE_RATIOS.get(family.strip())
+    return ratio * size_pt if ratio else None
+
 
 class PdfFontFamilies:
     """Map PDF font names to the family names Word needs, embeddable only.
@@ -314,6 +377,10 @@ class PdfFontFamilies:
         if matched:
             face = matched.get("regular") or next(iter(matched.values()))
             family = face.family or None
+        if family is None:
+            # Base-14 faces have no embedded stream to package, but their
+            # metric-compatible Word counterpart keeps the source line breaks.
+            family = _metric_alias(clean)
         self._cache[name] = family
         return family
 

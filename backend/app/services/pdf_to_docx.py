@@ -47,7 +47,12 @@ from PIL import Image, ImageOps
 from app.core.errors import ConversionError
 from app.services.base import ConversionContext, ConversionResult
 from app.services.capabilities import ocr_available
-from app.services.docx_fonts import FontMeasurer, PdfFontFamilies, embed_pdf_fonts
+from app.services.docx_fonts import (
+    FontMeasurer,
+    PdfFontFamilies,
+    embed_pdf_fonts,
+    word_line_height,
+)
 from app.services.docx_speedups import install_table_cell_cache
 from app.services.ocr import ocr_pdf_page
 from app.services.pdf_ops import _open_pdf, MAX_PAGES
@@ -1709,7 +1714,12 @@ def _convert_editable(
     ocr_mode = "always" if force_ocr else str(ctx.options.get("ocr", "never")).lower()
     language = str(ctx.options.get("language", "eng"))
     keep_tables = bool(ctx.options.get("tables", True)) and not force_ocr
-    page_breaks = bool(ctx.options.get("page_breaks", False))
+    # Editable mode rebuilds every page from its own block positions. Letting
+    # page 2 flow straight after page 1 moves all of its content up by the
+    # unused space at the bottom of page 1, which is the most visible "geser"
+    # in a multi-page PDF -> Word result. Keep the source page starts unless
+    # the caller explicitly turns this off.
+    page_breaks = bool(ctx.options.get("page_breaks", True))
     body_size = _body_font_size(page_analysis)
     headers = _header_footer_texts(page_analysis)
     # Name each run after the face recorded in the PDF (when that face can be
@@ -1732,12 +1742,11 @@ def _convert_editable(
                 continue
     section = document.sections[0]
     first = page_analysis[0]
-    _apply_page_geometry(
-        section,
-        first.width,
-        first.height,
-        _detect_margins(first),
-    )
+    # Margins are shared by every page of a section, so they must cover the
+    # union of those pages. Deriving them from page 1 alone pushed a page whose
+    # first line sat higher than page 1's down to page 1's top margin.
+    margins_by_page = _page_margins(page_analysis[:page_limit], font_families)
+    _apply_page_geometry(section, first.width, first.height, margins_by_page[0])
     current_size = (first.width, first.height)
     document.core_properties.title = Path(ctx.original_name).stem
 
@@ -1751,15 +1760,41 @@ def _convert_editable(
             geometry_changed = (
                 abs(width - current_size[0]) > 2 or abs(height - current_size[1]) > 2
             )
+            # Vertical position of the last thing written, so every block can
+            # carry the gap it had in the PDF instead of collapsing onto the
+            # previous line.
+            previous_bottom = section.top_margin.pt
+            last_paragraph = None
+            flow_extra_pt = 0.0
             if page_index > 0:
                 if geometry_changed:
                     section = document.add_section(WD_SECTION.NEW_PAGE)
                     _apply_page_geometry(
-                        section, width, height, _detect_margins(info)
+                        section,
+                        width,
+                        height,
+                        margins_by_page.get(
+                            page_index, _detect_margins(info, font_families)
+                        ),
                     )
                     current_size = (width, height)
                 elif page_breaks:
-                    document.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+                    _add_page_break(document)
+                if page_breaks or geometry_changed:
+                    # Every source page starts again from the top margin, so
+                    # the first block's gap must be measured from there, not
+                    # from the last block of the previous page.
+                    previous_bottom = section.top_margin.pt
+                    last_paragraph = None
+                    flow_extra_pt = 0.0
+            # Word ignores space-before on the first paragraph after a page
+            # break, so a page whose content starts lower than the section
+            # margin would jump to the top. The first flow item on pages 2+
+            # gets an exact-height spacer instead. Without a page/section break
+            # the content is still continuous, so no spacer is needed.
+            page_started = page_index == 0 or not (
+                page_breaks or geometry_changed
+            )
             available_width_inches = max(
                 1.0,
                 (width - section.left_margin.pt - section.right_margin.pt) / 72,
@@ -1876,6 +1911,30 @@ def _convert_editable(
             table_rects = [fitz.Rect(table.bbox) for table in tables]
             emitted: set[int] = set()
 
+            # Pictures that share a vertical band with other content (a logo
+            # beside the title, two images side by side) cannot be laid out one
+            # after another: the second one would move below the first and push
+            # every following paragraph down. They are anchored to the page
+            # instead, so the flow keeps the PDF's coordinates.
+            floating_images: set[int] = set()
+            if not two_column:
+                content_rects = [
+                    (id(block), fitz.Rect(block["bbox"])) for block in blocks
+                ]
+                content_rects.extend(
+                    (None, fitz.Rect(table.bbox)) for table in tables
+                )
+                for block in blocks:
+                    if block.get("type") != 1:
+                        continue
+                    rect = fitz.Rect(block["bbox"])
+                    for other_id, other in content_rects:
+                        if other_id == id(block):
+                            continue
+                        if min(rect.y1, other.y1) - max(rect.y0, other.y0) > 2.0:
+                            floating_images.add(id(block))
+                            break
+
             if not two_column:
                 interleaved: list[tuple[float, str, object]] = []
                 for block in ordered:
@@ -1887,23 +1946,30 @@ def _convert_editable(
                 interleaved.sort(key=lambda item: item[0])
                 ordered = [item[2] for item in interleaved]
 
-            # Vertical position of the last thing written on this page, so every
-            # block can carry the gap it had in the PDF instead of collapsing
-            # onto the previous line.
-            previous_bottom = section.top_margin.pt
-            last_paragraph = None
-            after_table = False
             for item in ordered:
                 if isinstance(item, tuple):
                     index, table = item
                     if index in emitted:
                         continue
                     emitted.add(index)
-                    gap = max([0.0, float(table.bbox[1]) - previous_bottom])
+                    gap = max(
+                        0.0,
+                        float(table.bbox[1]) - previous_bottom - flow_extra_pt,
+                    )
+                    if not page_started:
+                        if gap > 0.5:
+                            _add_spacer(document, gap, limit=height)
+                            previous_bottom += gap
+                            gap = 0.0
+                        page_started = True
                     if last_paragraph is not None:
                         last_paragraph.paragraph_format.space_after = Pt(
                             min(gap, MAX_BLOCK_GAP_PT)
                         )
+                    elif gap > 0.5:
+                        # First item on a page: a table cannot carry its own
+                        # space-before, so insert exact-height blank space.
+                        _add_spacer(document, gap)
                     # Never let a table run past the page edge: Word then
                     # squeezes every column until the text wraps per character
                     # and the table grows onto an extra page. The source table
@@ -1920,44 +1986,37 @@ def _convert_editable(
                         table_indent_in,
                         table_images.get(index, []),
                     )
-                    previous_bottom = float(table.bbox[3])
+                    border_sides = (
+                        table.borders if table.borders else TABLE_BORDER_SIDES
+                    )
+                    horizontal_borders = sum(
+                        side in border_sides
+                        for side in ("top", "bottom", "insideH")
+                    )
+                    previous_bottom = float(table.bbox[3]) + (
+                        TABLE_BORDER_PT * horizontal_borders
+                    )
                     last_paragraph = None
-                    after_table = True
+                    flow_extra_pt = TABLE_SEPARATOR_PT
                     continue
 
                 block = item
                 if id(block) in deferred_images:
                     continue
                 block_rect = fitz.Rect(block["bbox"])
-                gap = max(0.0, block_rect.y0 - previous_bottom)
-                if after_table:
-                    # _add_table keeps one empty paragraph after the table so
-                    # two tables in a row cannot merge; that paragraph already
-                    # takes up a line, so do not count it twice.
-                    gap = max(0.0, gap - TABLE_SEPARATOR_PT)
-                if block.get("type") == 1:
-                    if _add_image(
-                        document,
-                        block,
-                        available_width_inches,
-                        available_height_inches,
-                        page,
-                        page_index + 1,
-                        warnings,
-                        gap_pt=gap,
-                    ):
-                        copied_images += 1
-                    previous_bottom = block_rect.y1
-                    last_paragraph = None
-                    after_table = False
-                    continue
-
-                if table_rects and any(
-                    (block_rect & rect).get_area()
-                    > 0.5 * max(block_rect.get_area(), 1)
-                    for rect in table_rects
-                ):
-                    continue
+                gap = max(
+                    0.0,
+                    block_rect.y0 - previous_bottom - flow_extra_pt,
+                )
+                floating = (
+                    block.get("type") == 1 and id(block) in floating_images
+                )
+                if not page_started and not floating:
+                    if gap > 0.5:
+                        _add_spacer(document, gap, limit=height)
+                        previous_bottom += gap
+                        gap = 0.0
+                    page_started = True
                 placement = None
                 if not two_column:
                     placement = _TextPlacement(
@@ -1968,8 +2027,53 @@ def _convert_editable(
                         ),
                         gap_pt=gap,
                     )
+                if block.get("type") == 1:
+                    if floating:
+                        if _add_floating_image(
+                            document,
+                            block,
+                            width,
+                            height,
+                            page,
+                            page_index + 1,
+                            warnings,
+                        ):
+                            copied_images += 1
+                        # The anchor is a one-point paragraph in the flow; the
+                        # next block's gap compensates for it. Keep it as the
+                        # last paragraph so a following table's space-after is
+                        # applied after every anchor.
+                        flow_extra_pt += TABLE_SEPARATOR_PT
+                        last_paragraph = document.paragraphs[-1]
+                        continue
+                    if _add_image(
+                        document,
+                        block,
+                        available_width_inches,
+                        available_height_inches,
+                        page,
+                        page_index + 1,
+                        warnings,
+                        placement=placement,
+                    ):
+                        copied_images += 1
+                        last_paragraph = document.paragraphs[-1]
+                    else:
+                        last_paragraph = None
+                    previous_bottom = (
+                        block_rect.y1 + IMAGE_BOTTOM_LEADING_PT
+                    )
+                    flow_extra_pt = 0.0
+                    continue
+
+                if table_rects and any(
+                    (block_rect & rect).get_area()
+                    > 0.5 * max(block_rect.get_area(), 1)
+                    for rect in table_rects
+                ):
+                    continue
                 before = len(document.paragraphs)
-                _add_text_block(
+                block_bottom = _add_text_block(
                     document,
                     block,
                     body_size,
@@ -1980,8 +2084,12 @@ def _convert_editable(
                 )
                 if len(document.paragraphs) > before:
                     last_paragraph = document.paragraphs[-1]
-                    previous_bottom = block_rect.y1
-                    after_table = False
+                    # Measure the next gap from the Word line box this block
+                    # actually ends on, not from the taller PDF glyph box.
+                    previous_bottom = (
+                        block_bottom if block_bottom is not None else block_rect.y1
+                    )
+                    flow_extra_pt = 0.0
     finally:
         tables_source.close()
 
@@ -2033,8 +2141,10 @@ def _convert_editable(
 
 def _line_runs(
     line: dict, families: PdfFontFamilies | None = None
-) -> list[tuple[str, bool, bool, float, bool, str | None]]:
-    runs: list[tuple[str, bool, bool, float, bool, str | None]] = []
+) -> list[tuple[str, bool, bool, float, bool, str | None, str | None]]:
+    runs: list[
+        tuple[str, bool, bool, float, bool, str | None, str | None]
+    ] = []
     for span in line.get("spans", []):
         text = span.get("text", "")
         if not text:
@@ -2048,6 +2158,7 @@ def _line_runs(
                 float(span.get("size", 11)),
                 _is_superscript(span),
                 family,
+                _span_color(span),
             )
         )
     return runs
@@ -2163,6 +2274,11 @@ class DetectedTable:
         tuple[int, int],
         list[list[tuple[str, bool, str | None, str | None, float | None]]],
     ] = field(default_factory=dict)
+    # Distance from the table's left border to where its cell text starts.
+    # Word's w:tblInd positions the text, not the border, so the indent and
+    # the cell margin both need this value to keep the grid and the text at
+    # their source coordinates. None means the detector could not measure it.
+    cell_padding_pt: float | None = None
     # Most used text size in the table, in PDF points. Word stores sizes in
     # half-points, so 10.12pt becomes 10pt (the closest representable value).
     font_size: float | None = None
@@ -2266,13 +2382,23 @@ class _TableSource:
                 if rebuilt is not None
                 else _grid_table(page, table, self.families, fitz_page)
             )
+            cell_padding: float | None = None
             if grid is not None:
                 # Rebuild rows, widths and merges from the real cell geometry.
                 # ``table.columns`` gives the union bounding box of every cell
                 # in a column, which is wrong as soon as a row has merged
                 # cells: the widths then add up to several times the page and
                 # the scaled-down columns collapse to a few points wide.
-                cleaned_rows, row_heights, widths, merges, cell_runs = grid
+                (
+                    cleaned_rows,
+                    row_heights,
+                    widths,
+                    merges,
+                    cell_runs,
+                    padding,
+                ) = grid
+                if padding is not None:
+                    cell_padding = max(0.0, min(float(padding), 15.0))
             else:
                 try:
                     widths = [
@@ -2300,6 +2426,7 @@ class _TableSource:
                     merges=merges,
                     border_color=border_color,
                     cell_runs=cell_runs,
+                    cell_padding_pt=cell_padding,
                     font_size=(
                         max(sizes, key=lambda value: sizes[value]) if sizes else None
                     ),
@@ -2409,7 +2536,11 @@ def _span_color(span: dict) -> str | None:
 
 def _cell_text_runs(
     fitz_page, box, families: PdfFontFamilies | None
-) -> tuple[str, list[list[tuple[str, bool, str | None, str | None, float | None]]]]:
+) -> tuple[
+    str,
+    list[list[tuple[str, bool, str | None, str | None, float | None]]],
+    float | None,
+]:
     """Text and per-span runs of one cell, read with the PDF's own fonts.
 
     Spans are grouped by baseline, so a bold label and the SemiBold value next
@@ -2420,7 +2551,7 @@ def _cell_text_runs(
     try:
         data = fitz_page.get_text("dict", clip=fitz.Rect(box))
     except Exception:
-        return "", []
+        return "", [], None
     spans: list[tuple[float, float, float, float, str, str, str | None, float | None]] = []
     for block in data.get("blocks", []):
         for line in block.get("lines", []):
@@ -2449,7 +2580,8 @@ def _cell_text_runs(
                     )
                 )
     if not spans:
-        return "", []
+        return "", [], None
+    text_left = min(span[0] for span in spans)
     spans.sort(key=lambda item: ((item[1] + item[3]) / 2, item[0]))
 
     grouped: list[
@@ -2497,7 +2629,7 @@ def _cell_text_runs(
             previous_x1 = x1
         text_lines.append(line_text)
         run_lines.append(runs)
-    return "\n".join(text_lines).strip("\n"), run_lines
+    return "\n".join(text_lines).strip("\n"), run_lines, text_left
 
 
 def _grid_table(
@@ -2512,6 +2644,7 @@ def _grid_table(
             tuple[int, int],
             list[list[tuple[str, bool, str | None, str | None, float | None]]],
         ],
+        float | None,
     ]
     | None
 ):
@@ -2550,6 +2683,7 @@ def _grid_table(
         tuple[int, int],
         list[list[tuple[str, bool, str | None, str | None, float | None]]],
     ] = {}
+    text_lefts: list[float] = []
     for row_index, cells in enumerate(row_cells):
         starts: set[int] = set()
         for box in cells:
@@ -2567,7 +2701,11 @@ def _grid_table(
                 | None
             ) = None
             if fitz_page is not None:
-                text, run_lines = _cell_text_runs(fitz_page, box, families)
+                text, run_lines, text_left = _cell_text_runs(
+                    fitz_page, box, families
+                )
+                if text_left is not None:
+                    text_lefts.append(text_left)
             else:
                 try:
                     text = (
@@ -2591,7 +2729,8 @@ def _grid_table(
     if any(width <= 0 for width in widths):
         return None
     heights = [max(0.0, box[3] - box[1]) for box in row_boxes]
-    return rows, heights, widths, merges, cell_runs
+    padding = min(text_lefts) - xs[0] if text_lefts else None
+    return rows, heights, widths, merges, cell_runs, padding
 
 
 def _split_merged_table_row(
@@ -2771,9 +2910,14 @@ def _detect_table_borders(page, bbox) -> tuple[str, ...]:
 
 def _block_text(
     block: dict, families: PdfFontFamilies | None = None
-) -> tuple[str, list[tuple[str, bool, bool, float, bool, str | None]]]:
+) -> tuple[
+    str,
+    list[tuple[str, bool, bool, float, bool, str | None, str | None]],
+]:
     lines = []
-    runs: list[tuple[str, bool, bool, float, bool, str | None]] = []
+    runs: list[
+        tuple[str, bool, bool, float, bool, str | None, str | None]
+    ] = []
     for line in block.get("lines", []):
         text = _line_text(line)
         if text:
@@ -2809,11 +2953,12 @@ def _classify_text_block_for_heading(
 
 def _add_runs(
     paragraph,
-    runs: list[tuple[str, bool, bool, float, bool, str | None]],
+    runs: list[tuple[str, bool, bool, float, bool, str | None, str | None]],
     *,
     bold_all: bool = False,
+    color_all: bool = False,
 ) -> None:
-    for text, bold, italic, size, superscript, family in runs:
+    for text, bold, italic, size, superscript, family, color in runs:
         if not text:
             continue
         run = paragraph.add_run(text)
@@ -2824,6 +2969,11 @@ def _add_runs(
         else:
             run.bold = True if bold_all else bold
         run.italic = italic
+        if color:
+            run.font.color.rgb = RGBColor.from_string(color)
+        elif color_all:
+            # A Heading style would otherwise recolour black source text.
+            run.font.color.rgb = RGBColor.from_string("000000")
         if superscript:
             run.font.superscript = True
         if size and 6 <= size <= 48:
@@ -2912,7 +3062,9 @@ def _set_table_layout(table, total_width_pt: float, indent_pt: float) -> None:
     )
 
 
-def _set_table_cell_margins(table) -> None:
+def _set_table_cell_margins(
+    table, left_twips: int = TABLE_LEFT_MARGIN_TWIPS
+) -> None:
     tbl_pr = table._tbl.tblPr
     existing = tbl_pr.find(qn("w:tblCellMar"))
     if existing is not None:
@@ -2920,7 +3072,7 @@ def _set_table_cell_margins(table) -> None:
     margins = OxmlElement("w:tblCellMar")
     for side, value in (
         ("top", 0),
-        ("left", TABLE_LEFT_MARGIN_TWIPS),
+        ("left", max(0, int(left_twips))),
         ("bottom", 0),
         ("right", TABLE_RIGHT_MARGIN_TWIPS),
     ):
@@ -3375,12 +3527,22 @@ def _add_table(
         for width in _table_column_widths(detected, columns, max_width_inches)
     ]
     widths = [width / 20 for width in grid_widths]
+    padding_pt = (
+        float(TABLE_LEFT_MARGIN_TWIPS) / 20
+        if detected.cell_padding_pt is None
+        else max(0.0, min(float(detected.cell_padding_pt), 15.0))
+    )
     table = document.add_table(rows=len(rows), cols=columns)
     table.style = "Table Grid"
     table.autofit = False
     table.alignment = WD_TABLE_ALIGNMENT.LEFT
-    _set_table_layout(table, sum(widths), indent_inches * 72)
-    _set_table_cell_margins(table)
+    # Word measures w:tblInd from the margin to the cell *text*, not to the
+    # table border. Adding the cell padding puts the border back on the PDF's
+    # table edge and the text on the PDF's text edge at the same time.
+    _set_table_layout(
+        table, sum(widths), indent_inches * 72 + padding_pt
+    )
+    _set_table_cell_margins(table, round(padding_pt * 20))
     _set_table_borders(
         table,
         detected.borders if detected.borders else TABLE_BORDER_SIDES,
@@ -3457,11 +3619,9 @@ def _add_table(
             span = merge_span.get((row_index, column_index), 1)
             column_width = sum(widths[column_index : column_index + span])
             cell.width = Twips(sum(grid_widths[column_index : column_index + span]))
-            cell.vertical_alignment = (
-                WD_CELL_VERTICAL_ALIGNMENT.CENTER
-                if label_values
-                else WD_CELL_VERTICAL_ALIGNMENT.TOP
-            )
+            # PDF table text is normally centred in its row; top alignment
+            # made every cell read a few points higher than the source.
+            cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
             lines = value.splitlines() or [""]
             styled_lines = (
                 detected.cell_runs.get((row_index, column_index))
@@ -3541,7 +3701,9 @@ def _add_table(
         for paragraph in table.cell(row_index, column_index).paragraphs:
             paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
-    document.add_paragraph()
+    # One-point separator: enough to keep two consecutive tables apart, small
+    # enough not to push the next paragraph down by a whole line.
+    _add_tiny_paragraph(document)
     return table
 
 
@@ -3670,7 +3832,7 @@ def _add_image(
     page,
     page_number: int,
     warnings: list[str],
-    gap_pt: float = 0.0,
+    placement: _TextPlacement | None = None,
 ) -> bool:
     data = block.get("image")
     rect = fitz.Rect(block["bbox"])
@@ -3685,29 +3847,158 @@ def _add_image(
         warnings.append(f"Gambar pada halaman {page_number} tidak dapat disalin ke Word.")
         return False
 
-    width_inches = max(0.1, rect.width / 72)
-    height_inches = max(0.1, rect.height / 72)
+    width_pt = max(1.0, rect.width)
+    height_pt = max(1.0, rect.height)
+    left_indent = 0.0
+    alignment = None
+    available_pt = max_width_inches * 72
+    if placement is not None:
+        content_right = placement.left_pt + placement.width_pt
+        if (
+            abs(rect.x1 - content_right) <= PLACEMENT_EDGE_TOLERANCE
+            and rect.x0 - placement.left_pt > placement.width_pt * 0.35
+        ):
+            alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        elif (
+            abs(
+                (rect.x0 + rect.x1) / 2
+                - (placement.left_pt + placement.width_pt / 2)
+            )
+            <= PLACEMENT_EDGE_TOLERANCE
+            and rect.x0 - placement.left_pt > 4
+        ):
+            alignment = WD_ALIGN_PARAGRAPH.CENTER
+        else:
+            left_indent = max(0.0, rect.x0 - placement.left_pt)
+        if alignment is None:
+            # A right-hand image cannot use the full content width.
+            available_pt = max(1.0, content_right - max(rect.x0, placement.left_pt))
+        else:
+            available_pt = placement.width_pt
     scale = min(
         1.0,
-        max_width_inches / width_inches if width_inches else 1.0,
-        max_height_inches / height_inches if height_inches else 1.0,
+        available_pt / width_pt if width_pt else 1.0,
+        (max_height_inches * 72) / height_pt if height_pt else 1.0,
     )
     try:
         document.add_picture(
             stream,
-            width=Inches(width_inches * scale),
-            height=Inches(height_inches * scale),
+            width=Inches(width_pt * scale / 72),
+            height=Inches(height_pt * scale / 72),
         )
-        # add_picture appends the drawing to a fresh paragraph; give that
-        # paragraph the vertical gap the image had in the PDF.
-        if gap_pt > 0:
-            document.paragraphs[-1].paragraph_format.space_before = Pt(
-                min(gap_pt, MAX_BLOCK_GAP_PT)
-            )
+        # add_picture appends the drawing to a fresh paragraph. Give that
+        # paragraph the vertical gap the image had in the PDF and keep its
+        # horizontal position (the old code always left-aligned it).
+        paragraph = document.paragraphs[-1]
+        paragraph_format = paragraph.paragraph_format
+        gap = placement.gap_pt if placement is not None else 0.0
+        paragraph_format.space_before = Pt(
+            max(0.0, min(gap, MAX_BLOCK_GAP_PT))
+        )
+        paragraph_format.space_after = Pt(0)
+        if alignment is not None:
+            paragraph.alignment = alignment
+        elif left_indent > 2:
+            paragraph_format.left_indent = Pt(left_indent)
         return True
     except (KeyError, ValueError, OSError):
         warnings.append(f"Gambar pada halaman {page_number} ditolak oleh penulis DOCX.")
         return False
+
+
+def _float_drawing(run, x_pt: float, y_pt: float) -> bool:
+    """Turn the run's inline picture into a page-anchored floating one.
+
+    Flow layout stacks two images that sat side by side in the PDF, which moves
+    one of them and everything below it. An anchored picture keeps the exact
+    page position and does not take part in the text flow.
+    """
+    drawing = run._r.find(qn("w:drawing"))
+    if drawing is None or not len(drawing):
+        return False
+    inline = drawing[0]
+    if inline.tag != qn("wp:inline"):
+        return False
+    anchor = OxmlElement("wp:anchor")
+    for name, value in (
+        ("distT", "0"),
+        ("distB", "0"),
+        ("distL", "0"),
+        ("distR", "0"),
+        ("simplePos", "0"),
+        ("relativeHeight", "0"),
+        ("behindDoc", "1"),
+        ("locked", "0"),
+        ("layoutInCell", "1"),
+        ("allowOverlap", "1"),
+    ):
+        anchor.set(name, value)
+    simple = OxmlElement("wp:simplePos")
+    simple.set("x", "0")
+    simple.set("y", "0")
+    anchor.append(simple)
+    for axis, value in (("H", x_pt), ("V", y_pt)):
+        position = OxmlElement(f"wp:position{axis}")
+        position.set("relativeFrom", "page")
+        offset = OxmlElement("wp:posOffset")
+        offset.text = str(int(round(value * 12700)))
+        position.append(offset)
+        anchor.append(position)
+    for tag in ("wp:extent", "wp:effectExtent"):
+        child = inline.find(qn(tag))
+        if child is not None:
+            anchor.append(child)
+    anchor.append(OxmlElement("wp:wrapNone"))
+    for tag in ("wp:docPr", "wp:cNvGraphicFramePr", "a:graphic"):
+        child = inline.find(qn(tag))
+        if child is not None:
+            anchor.append(child)
+    drawing.replace(inline, anchor)
+    return True
+
+
+def _add_floating_image(
+    document,
+    block: dict,
+    max_width_pt: float,
+    max_height_pt: float,
+    page,
+    page_number: int,
+    warnings: list[str],
+) -> bool:
+    """Place an image at its exact PDF page position, outside the text flow."""
+    data = block.get("image")
+    rect = fitz.Rect(block["bbox"])
+    if not data:
+        warnings.append(
+            f"Gambar pada halaman {page_number} tidak memiliki data yang dapat dibaca."
+        )
+        return False
+    stream = _prepare_image(data, block, page, rect, warnings, page_number)
+    if stream is None:
+        warnings.append(f"Gambar pada halaman {page_number} tidak dapat disalin ke Word.")
+        return False
+    width_pt = max(1.0, rect.width)
+    height_pt = max(1.0, rect.height)
+    scale = min(
+        1.0,
+        max_width_pt / width_pt if width_pt else 1.0,
+        max_height_pt / height_pt if height_pt else 1.0,
+    )
+    paragraph = _add_tiny_paragraph(document)
+    run = paragraph.add_run()
+    try:
+        run.add_picture(
+            stream,
+            width=Inches(width_pt * scale / 72),
+            height=Inches(height_pt * scale / 72),
+        )
+    except (KeyError, ValueError, OSError):
+        warnings.append(f"Gambar pada halaman {page_number} ditolak oleh penulis DOCX.")
+        return False
+    if not _float_drawing(run, rect.x0, rect.y0):
+        return False
+    return True
 
 
 def _page_size(page) -> tuple[float, float]:
@@ -3716,25 +4007,140 @@ def _page_size(page) -> tuple[float, float]:
     return float(rect.width), float(rect.height)
 
 
-def _detect_margins(info: PageInfo) -> tuple[float, float, float, float]:
-    """Approximate the source margins from the content bounding box (points)."""
-    width, height = info.width, info.height
-    default = 0.8 * 72
+def _line_glyph_bounds(line: dict) -> tuple[float, float] | None:
+    """Top and bottom of the actual glyphs on a line, without Word's leading."""
+    spans = [
+        span
+        for span in line.get("spans", [])
+        if str(span.get("text", "")).strip()
+    ]
+    if not spans:
+        return None
+    try:
+        top = min(float(span["bbox"][1]) for span in spans)
+        bottom = max(float(span["bbox"][3]) for span in spans)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return top, bottom
+
+
+def _page_top_margin(info: PageInfo, families: PdfFontFamilies | None) -> float | None:
+    """Section top margin that lets the page's first line land on its glyph top.
+
+    Word anchors an exact-height line at its baseline, so the line box starts a
+    little above the glyph. Using the PDF block's bbox top (which already
+    includes the source's leading) as the margin pushed the first line down by
+    that leading on every page.
+    """
     blocks = [block for block in info.blocks if block.get("bbox")]
+    if not blocks:
+        return None
+    top_block = min(blocks, key=lambda block: block["bbox"][1])
+    if top_block.get("type") != 0:
+        return float(top_block["bbox"][1])
+    lines = [
+        line for line in top_block.get("lines", []) if _line_text(line).strip()
+    ]
+    if not lines:
+        return float(top_block["bbox"][1])
+    first = _line_glyph_bounds(lines[0])
+    if first is None:
+        return float(top_block["bbox"][1])
+    glyph_top = first[0]
+    spans = [
+        span
+        for span in lines[0].get("spans", [])
+        if str(span.get("text", "")).strip()
+    ]
+    size = max((float(span.get("size", 11)) for span in spans), default=11.0)
+    family = None
+    if families is not None:
+        for span in spans:
+            family = families.family(str(span.get("font", "")))
+            if family:
+                break
+    word_height = word_line_height(family, size) or (first[1] - first[0])
+    line_height = word_height
+    if len(lines) > 1:
+        tops = [float(line["bbox"][1]) for line in lines]
+        pitches = [
+            lower - upper
+            for upper, lower in zip(tops, tops[1:])
+            if 0.5 <= lower - upper <= MAX_BLOCK_GAP_PT
+        ]
+        if pitches:
+            pitches.sort()
+            line_height = pitches[len(pitches) // 2]
+    # Mirror _place_block: the first line box starts (line height - Word font
+    # height) above the glyphs. Using the PDF span height here instead pushed
+    # the first line down by the difference between the two.
+    return max(0.0, glyph_top - (line_height - word_height))
+
+
+def _page_margins(
+    pages: list[PageInfo], families: PdfFontFamilies | None = None
+) -> dict[int, tuple[float, float, float, float]]:
+    """Margins for each page, shared by the contiguous same-size pages.
+
+    A Word section has one set of margins. Deriving them from a single page
+    made every other page of that section start at page 1's top/left margin,
+    so content that sat 10-20 pt higher in the PDF was pushed down.
+    """
+    margins: dict[int, tuple[float, float, float, float]] = {}
+    start = 0
+    while start < len(pages):
+        end = start + 1
+        width, height = pages[start].width, pages[start].height
+        while end < len(pages):
+            candidate = pages[end]
+            if (
+                abs(candidate.width - width) > 2
+                or abs(candidate.height - height) > 2
+            ):
+                break
+            end += 1
+        value = _detect_margins(pages[start:end], families)
+        for page in pages[start:end]:
+            margins[page.index] = value
+        start = end
+    return margins
+
+
+def _detect_margins(
+    pages: PageInfo | list[PageInfo],
+    families: PdfFontFamilies | None = None,
+) -> tuple[float, float, float, float]:
+    """Approximate the source margins from the content bounding box (points)."""
+    if isinstance(pages, PageInfo):
+        pages = [pages]
+    width, height = pages[0].width, pages[0].height
+    default = 0.8 * 72
+    blocks = [
+        block
+        for info in pages
+        for block in info.blocks
+        if block.get("bbox")
+    ]
     if not blocks:
         return default, default, default, default
     x0 = min(block["bbox"][0] for block in blocks)
-    y0 = min(block["bbox"][1] for block in blocks)
-    x1 = max(block["bbox"][2] for block in blocks)
     y1 = max(block["bbox"][3] for block in blocks)
-    # Full-page backgrounds or a very small text area would produce nonsense.
-    if (x1 - x0) < width * 0.4 or (y1 - y0) < height * 0.4:
-        return default, default, default, default
-    clamp = lambda value, limit: max(18.0, min(value, limit))  # noqa: E731
-    left = clamp(x0, width * 0.25)
-    right = clamp(width - x1, width * 0.25)
-    top = clamp(y0, height * 0.25)
-    bottom = clamp(height - y1, height * 0.25)
+    top_candidates = [
+        value
+        for info in pages
+        if (value := _page_top_margin(info, families)) is not None
+    ]
+    y0 = min(top_candidates) if top_candidates else min(
+        block["bbox"][1] for block in blocks
+    )
+    x1 = max(block["bbox"][2] for block in blocks)
+    # A block that touches the page edge is a full-bleed image or panel: the
+    # margin there is zero, not the 18 pt safety value. Forcing 18 pt shifted
+    # every full-page picture inwards.
+    left = 0.0 if x0 <= 2 else min(max(x0, 0.0), width * 0.25)
+    right = 0.0 if x1 >= width - 2 else min(max(width - x1, 0.0), width * 0.25)
+    top = 0.0 if y0 <= 2 else min(max(y0, 0.0), height * 0.25)
+    bottom = 0.0 if y1 >= height - 2 else min(max(height - y1, 0.0), height * 0.25)
     if left + right > width * 0.8:
         left = right = default
     if top + bottom > height * 0.8:
@@ -3792,8 +4198,57 @@ class _TextPlacement:
 # glyph widths of the substituted face.
 PLACEMENT_EDGE_TOLERANCE = 8.0
 MAX_BLOCK_GAP_PT = 400.0
-# Height of the empty paragraph _add_table leaves after a table.
-TABLE_SEPARATOR_PT = 13.0
+# Height of the empty paragraph _add_table leaves after a table. It only has
+# to keep two consecutive tables from merging; one point is enough and keeps
+# the next block at its PDF position.
+TABLE_SEPARATOR_PT = 1.0
+# Word draws a 0.75 pt border for the table grid and adds it on top of the row
+# heights, so a two-row table ends ~2.25 pt below its PDF box. The gap after
+# the table is reduced by this amount to keep the next paragraph in place.
+TABLE_BORDER_PT = 0.75
+# An inline picture sits on the text baseline, so Word's picture paragraph ends
+# a little below the image. Measuring the next gap from the image bottom alone
+# moved every following paragraph up by ~2 pt.
+IMAGE_BOTTOM_LEADING_PT = 1.7
+
+
+def _add_tiny_paragraph(document):
+    """An empty paragraph that occupies one point instead of a full line."""
+    paragraph = document.add_paragraph()
+    paragraph_format = paragraph.paragraph_format
+    paragraph_format.space_before = Pt(0)
+    paragraph_format.space_after = Pt(0)
+    paragraph_format.line_spacing = Pt(TABLE_SEPARATOR_PT)
+    paragraph.add_run().font.size = Pt(1)
+    return paragraph
+
+
+def _add_page_break(document) -> None:
+    """Start the next source page without adding a full empty line.
+
+    ``add_break(WD_BREAK.PAGE)`` normally leaves the break paragraph's whole
+    line on the previous page. At the bottom of a nearly full page that line
+    can push the last block onto an extra page, which then shifts every later
+    page. A one-point paragraph carries the break invisibly.
+    """
+    paragraph = _add_tiny_paragraph(document)
+    paragraph.add_run().add_break(WD_BREAK.PAGE)
+
+
+def _add_spacer(
+    document, height_pt: float, limit: float = MAX_BLOCK_GAP_PT
+) -> None:
+    """Blank vertical space of an exact height (used before a table)."""
+    if height_pt <= 0.5:
+        return
+    paragraph = document.add_paragraph()
+    paragraph_format = paragraph.paragraph_format
+    paragraph_format.space_before = Pt(0)
+    paragraph_format.space_after = Pt(0)
+    paragraph_format.line_spacing = Pt(
+        max(1.0, min(float(height_pt), float(limit)))
+    )
+    paragraph.add_run().font.size = Pt(1)
 
 
 def _place_block(
@@ -3802,7 +4257,8 @@ def _place_block(
     placement: _TextPlacement | None,
     *,
     keep_alignment: bool,
-) -> None:
+    word_height_pt: float | None = None,
+) -> float | None:
     """Keep a Word paragraph at the position its PDF block had.
 
     The editable path rebuilds paragraphs in reading order, so without this a
@@ -3812,34 +4268,124 @@ def _place_block(
     geometry restores those four properties.
     """
     if placement is None:
-        return
+        return None
     paragraph_format = paragraph.paragraph_format
-    paragraph_format.space_before = Pt(
-        max(0.0, min(placement.gap_pt, MAX_BLOCK_GAP_PT))
-    )
     rect = fitz.Rect(block["bbox"])
+    lines = [
+        line
+        for line in block.get("lines", [])
+        if _line_text(line).strip()
+    ]
+    first_height = 0.0
+    first_glyph_top = rect.y0
+    pitch = 0.0
+    if lines:
+        bounds = _line_glyph_bounds(lines[0])
+        if bounds is not None:
+            first_glyph_top = bounds[0]
+            first_height = max(0.0, bounds[1] - bounds[0])
+        else:
+            first_height = max(
+                0.0,
+                float(lines[0]["bbox"][3]) - float(lines[0]["bbox"][1]),
+            )
+        if len(lines) > 1:
+            tops = [float(line["bbox"][1]) for line in lines]
+            pitches = [
+                lower - upper
+                for upper, lower in zip(tops, tops[1:])
+                if 0.5 <= lower - upper <= MAX_BLOCK_GAP_PT
+            ]
+            if pitches:
+                pitches.sort()
+                pitch = pitches[len(pitches) // 2]
+    # Word places the baseline at the bottom of an exact-height line box. The
+    # glyph top therefore sits (line height - Word's own font height) below the
+    # box top. Using the PDF's taller line box as the height pushed substituted
+    # Arial/Times/Courier text down by 2-4 pt per paragraph; use the Word face's
+    # height for a single line, and the PDF's baseline pitch for a paragraph.
+    word_height = word_height_pt or first_height
+    line_height = pitch if pitch > 0 else word_height
+
     width = placement.width_pt
-    if width <= 4:
-        return
     left = placement.left_pt
     right = left + width
-    if keep_alignment and rect.width <= width * 0.9:
+
+    alignment = None
+    if width > 4 and keep_alignment and rect.width <= width * 0.9:
         if (
             abs((rect.x0 + rect.x1) / 2 - (left + width / 2))
             <= PLACEMENT_EDGE_TOLERANCE
             and rect.x0 - left > 4
         ):
-            paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            return
-        if (
+            alignment = WD_ALIGN_PARAGRAPH.CENTER
+        elif (
             abs(rect.x1 - right) <= PLACEMENT_EDGE_TOLERANCE
             and rect.x0 - left > width * 0.35
         ):
-            paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-            return
-    indent = rect.x0 - left
-    if 2 < indent < width - 12:
-        paragraph_format.left_indent = Pt(indent)
+            alignment = WD_ALIGN_PARAGRAPH.RIGHT
+
+    left_indent = 0.0
+    right_indent = 0.0
+    if alignment is None and width > 4:
+        indent = rect.x0 - left
+        if 2 < indent < width - 12:
+            left_indent = indent
+        if len(lines) > 1:
+            # Keep a multi-line block as wide as it was. Without this, a narrow
+            # column or an indented quote re-wraps at the full page width,
+            # changes its number of lines and moves everything below it.
+            right_gap = right - rect.x1
+            if 2 < right_gap < width - 12:
+                right_indent = right_gap
+
+    # A source line that runs past the content edge (clipped text, a long URL)
+    # wraps into extra Word lines. Counting them keeps the next block at its
+    # PDF position instead of pushing it down by one line per wrap.
+    extra_lines = 0
+    available = max(1.0, width - left_indent - right_indent)
+    if alignment is None and lines:
+        for line in lines:
+            line_width = max(
+                0.0, float(line["bbox"][2]) - float(line["bbox"][0])
+            )
+            if line_width > available + 1.0:
+                extra_lines += max(0, math.ceil(line_width / available) - 1)
+
+    correction = word_height - line_height
+    gap = placement.gap_pt + (first_glyph_top - rect.y0)
+    paragraph_format.space_before = Pt(
+        max(
+            0.0,
+            min(gap + correction, MAX_BLOCK_GAP_PT),
+        )
+    )
+    if line_height > 0:
+        # A multiple line spacing (the Word default is 1.08) changes the pitch
+        # of every line, so a 40-line paragraph drifts several points by its
+        # end and pushes everything below it. Exact spacing keeps the PDF's
+        # own line pitch.
+        paragraph_format.line_spacing = Pt(round(line_height * 20) / 20)
+    # Bottom of this paragraph's last line box in PDF coordinates. The next
+    # block's gap must be measured from here, not from the PDF glyph bottom:
+    # a Word line box is shorter than the PDF's ascender/descender box, and
+    # using the PDF bottom moved every following paragraph up by 2-3 pt more
+    # than the one before it.
+    bottom = (
+        first_glyph_top
+        + (max(0, len(lines) - 1) + extra_lines) * line_height
+        + word_height
+        if lines
+        else rect.y1
+    )
+    if alignment is not None:
+        paragraph.alignment = alignment
+        return bottom
+    if left_indent > 0:
+        paragraph_format.left_indent = Pt(left_indent)
+    if right_indent > 0:
+        paragraph_format.right_indent = Pt(right_indent)
+    return bottom
 
 
 def _add_text_block(
@@ -3850,36 +4396,60 @@ def _add_text_block(
     warnings: list[str],
     families: PdfFontFamilies | None = None,
     placement: _TextPlacement | None = None,
-) -> None:
+) -> float | None:
     text, runs = _block_text(block, families)
     if not text or text in headers:
-        return
+        return None
     max_size = max((run[3] for run in runs), default=body_size)
+    family = next((run[5] for run in runs if run[0].strip() and run[5]), None)
+    word_height = word_line_height(family, max_size)
     bold = bool(runs) and all(run[1] for run in runs if run[0].strip())
     kind, level = _classify_text_block_for_heading(
         text, max_size, body_size, bold, len(block.get("lines", []))
     )
 
     if kind == "li":
-        match = BULLET_RE.match(text) or NUMBER_RE.match(text)
-        content = match.group(3) if match else text
-        style = "List Number" if NUMBER_RE.match(text) else "List Bullet"
-        paragraph = document.add_paragraph(style=style)
-        # Add content as plain text - runs include list marker which we don't want
-        _add_runs(paragraph, [(content, False, False, body_size, False, None)])
-        _place_block(paragraph, block, placement, keep_alignment=False)
-        return
+        # Keep the marker as text. Word's List Number/List Bullet styles add
+        # their own 0.25" indent and their contextual spacing suppresses the
+        # gap between items, so the first item moved right and every following
+        # item moved up. Writing "1. ..." as a normal paragraph keeps both the
+        # marker's position and the PDF's paragraph spacing.
+        paragraph = document.add_paragraph()
+        _add_runs(paragraph, runs)
+        paragraph.paragraph_format.space_after = Pt(0)
+        return _place_block(
+            paragraph,
+            block,
+            placement,
+            keep_alignment=False,
+            word_height_pt=word_height,
+        )
 
     if kind == "h" and level:
         paragraph = document.add_paragraph(style=HEADING_STYLE[level])
-        _add_runs(paragraph, runs, bold_all=True)
+        # Keep the PDF's own weight and colour. Forcing bold on an 18 pt
+        # regular title makes Arial about 8% wider, so every word after the
+        # first one slides right; a heading style would also paint black source
+        # text blue.
+        _add_runs(paragraph, runs, color_all=True)
         paragraph.paragraph_format.space_after = Pt(0)
-        _place_block(paragraph, block, placement, keep_alignment=True)
-        return
+        return _place_block(
+            paragraph,
+            block,
+            placement,
+            keep_alignment=True,
+            word_height_pt=word_height,
+        )
 
     paragraph = document.add_paragraph()
     _add_runs(paragraph, runs)
     paragraph.paragraph_format.space_after = Pt(0)
     if text.endswith((".", "!", "?", ":", ";")) and len(text) > 60:
         paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    _place_block(paragraph, block, placement, keep_alignment=True)
+    return _place_block(
+        paragraph,
+        block,
+        placement,
+        keep_alignment=True,
+        word_height_pt=word_height,
+    )
