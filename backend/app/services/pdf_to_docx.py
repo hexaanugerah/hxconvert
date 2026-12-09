@@ -1887,12 +1887,23 @@ def _convert_editable(
                 interleaved.sort(key=lambda item: item[0])
                 ordered = [item[2] for item in interleaved]
 
+            # Vertical position of the last thing written on this page, so every
+            # block can carry the gap it had in the PDF instead of collapsing
+            # onto the previous line.
+            previous_bottom = section.top_margin.pt
+            last_paragraph = None
+            after_table = False
             for item in ordered:
                 if isinstance(item, tuple):
                     index, table = item
                     if index in emitted:
                         continue
                     emitted.add(index)
+                    gap = max([0.0, float(table.bbox[1]) - previous_bottom])
+                    if last_paragraph is not None:
+                        last_paragraph.paragraph_format.space_after = Pt(
+                            min(gap, MAX_BLOCK_GAP_PT)
+                        )
                     # Never let a table run past the page edge: Word then
                     # squeezes every column until the text wraps per character
                     # and the table grows onto an extra page. The source table
@@ -1909,11 +1920,21 @@ def _convert_editable(
                         table_indent_in,
                         table_images.get(index, []),
                     )
+                    previous_bottom = float(table.bbox[3])
+                    last_paragraph = None
+                    after_table = True
                     continue
 
                 block = item
                 if id(block) in deferred_images:
                     continue
+                block_rect = fitz.Rect(block["bbox"])
+                gap = max(0.0, block_rect.y0 - previous_bottom)
+                if after_table:
+                    # _add_table keeps one empty paragraph after the table so
+                    # two tables in a row cannot merge; that paragraph already
+                    # takes up a line, so do not count it twice.
+                    gap = max(0.0, gap - TABLE_SEPARATOR_PT)
                 if block.get("type") == 1:
                     if _add_image(
                         document,
@@ -1923,20 +1944,44 @@ def _convert_editable(
                         page,
                         page_index + 1,
                         warnings,
+                        gap_pt=gap,
                     ):
                         copied_images += 1
+                    previous_bottom = block_rect.y1
+                    last_paragraph = None
+                    after_table = False
                     continue
 
-                block_rect = fitz.Rect(block["bbox"])
                 if table_rects and any(
                     (block_rect & rect).get_area()
                     > 0.5 * max(block_rect.get_area(), 1)
                     for rect in table_rects
                 ):
                     continue
+                placement = None
+                if not two_column:
+                    placement = _TextPlacement(
+                        left_pt=section.left_margin.pt,
+                        width_pt=max(
+                            1.0,
+                            width - section.left_margin.pt - section.right_margin.pt,
+                        ),
+                        gap_pt=gap,
+                    )
+                before = len(document.paragraphs)
                 _add_text_block(
-                    document, block, body_size, headers, warnings, font_families
+                    document,
+                    block,
+                    body_size,
+                    headers,
+                    warnings,
+                    font_families,
+                    placement=placement,
                 )
+                if len(document.paragraphs) > before:
+                    last_paragraph = document.paragraphs[-1]
+                    previous_bottom = block_rect.y1
+                    after_table = False
     finally:
         tables_source.close()
 
@@ -3625,6 +3670,7 @@ def _add_image(
     page,
     page_number: int,
     warnings: list[str],
+    gap_pt: float = 0.0,
 ) -> bool:
     data = block.get("image")
     rect = fitz.Rect(block["bbox"])
@@ -3652,6 +3698,12 @@ def _add_image(
             width=Inches(width_inches * scale),
             height=Inches(height_inches * scale),
         )
+        # add_picture appends the drawing to a fresh paragraph; give that
+        # paragraph the vertical gap the image had in the PDF.
+        if gap_pt > 0:
+            document.paragraphs[-1].paragraph_format.space_before = Pt(
+                min(gap_pt, MAX_BLOCK_GAP_PT)
+            )
         return True
     except (KeyError, ValueError, OSError):
         warnings.append(f"Gambar pada halaman {page_number} ditolak oleh penulis DOCX.")
@@ -3726,6 +3778,70 @@ def _paragraphs_from_ocr(text: str, style: str = "Normal") -> list[tuple[str, st
     return paragraphs
 
 
+@dataclass
+class _TextPlacement:
+    """Where a PDF text block sits inside the Word content area (points)."""
+
+    left_pt: float
+    width_pt: float
+    gap_pt: float = 0.0
+
+
+# A centred or right-aligned block is only treated as such when its edge lands
+# within this many points of the content edge. The slack absorbs the different
+# glyph widths of the substituted face.
+PLACEMENT_EDGE_TOLERANCE = 8.0
+MAX_BLOCK_GAP_PT = 400.0
+# Height of the empty paragraph _add_table leaves after a table.
+TABLE_SEPARATOR_PT = 13.0
+
+
+def _place_block(
+    paragraph,
+    block: dict,
+    placement: _TextPlacement | None,
+    *,
+    keep_alignment: bool,
+) -> None:
+    """Keep a Word paragraph at the position its PDF block had.
+
+    The editable path rebuilds paragraphs in reading order, so without this a
+    centred title, a right-aligned date, an indented bullet and the gap before
+    the next section all collapse to the left margin one line apart. That is
+    the "everything moved" look of a PDF -> Word file. The block's own
+    geometry restores those four properties.
+    """
+    if placement is None:
+        return
+    paragraph_format = paragraph.paragraph_format
+    paragraph_format.space_before = Pt(
+        max(0.0, min(placement.gap_pt, MAX_BLOCK_GAP_PT))
+    )
+    rect = fitz.Rect(block["bbox"])
+    width = placement.width_pt
+    if width <= 4:
+        return
+    left = placement.left_pt
+    right = left + width
+    if keep_alignment and rect.width <= width * 0.9:
+        if (
+            abs((rect.x0 + rect.x1) / 2 - (left + width / 2))
+            <= PLACEMENT_EDGE_TOLERANCE
+            and rect.x0 - left > 4
+        ):
+            paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            return
+        if (
+            abs(rect.x1 - right) <= PLACEMENT_EDGE_TOLERANCE
+            and rect.x0 - left > width * 0.35
+        ):
+            paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            return
+    indent = rect.x0 - left
+    if 2 < indent < width - 12:
+        paragraph_format.left_indent = Pt(indent)
+
+
 def _add_text_block(
     document,
     block: dict,
@@ -3733,6 +3849,7 @@ def _add_text_block(
     headers: set[str],
     warnings: list[str],
     families: PdfFontFamilies | None = None,
+    placement: _TextPlacement | None = None,
 ) -> None:
     text, runs = _block_text(block, families)
     if not text or text in headers:
@@ -3750,17 +3867,19 @@ def _add_text_block(
         paragraph = document.add_paragraph(style=style)
         # Add content as plain text - runs include list marker which we don't want
         _add_runs(paragraph, [(content, False, False, body_size, False, None)])
+        _place_block(paragraph, block, placement, keep_alignment=False)
         return
 
     if kind == "h" and level:
         paragraph = document.add_paragraph(style=HEADING_STYLE[level])
         _add_runs(paragraph, runs, bold_all=True)
-        paragraph.paragraph_format.space_before = Pt(10 if level > 1 else 14)
-        paragraph.paragraph_format.space_after = Pt(4)
+        paragraph.paragraph_format.space_after = Pt(0)
+        _place_block(paragraph, block, placement, keep_alignment=True)
         return
 
     paragraph = document.add_paragraph()
     _add_runs(paragraph, runs)
-    paragraph.paragraph_format.space_after = Pt(6)
+    paragraph.paragraph_format.space_after = Pt(0)
     if text.endswith((".", "!", "?", ":", ";")) and len(text) > 60:
         paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    _place_block(paragraph, block, placement, keep_alignment=True)

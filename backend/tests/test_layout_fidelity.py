@@ -6,6 +6,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 from tests.conftest import upload
 
@@ -146,6 +147,78 @@ def test_layout_mode_keeps_raster_jpx_and_vector_visuals(client, rich_pdf_bytes)
         assert "Vector chart" in pdf_text
     finally:
         pdf.close()
+
+
+def _positioned_pdf() -> bytes:
+    """A4 page whose text sits at deliberate positions: centred title,
+    right-aligned date, an indented block and a paragraph after a large gap."""
+    import fitz
+
+    document = fitz.open()
+    page = document.new_page(width=595, height=842)
+    left, right = 56, 539
+    title = "Laporan Bulanan"
+    title_width = fitz.get_text_length(title, fontname="helv", fontsize=18)
+    page.insert_text(
+        ((left + right) / 2 - title_width / 2, 80), title, fontsize=18
+    )
+    date = "9 Desember 2026"
+    date_width = fitz.get_text_length(date, fontname="helv", fontsize=11)
+    page.insert_text((right - date_width, 110), date, fontsize=11)
+    page.insert_text((left, 150), "Paragraf pada margin kiri dokumen.", fontsize=11)
+    page.insert_text((left + 36, 200), "Butir menjorok tiga puluh enam poin.", fontsize=11)
+    page.insert_text((left + 36, 225), "Butir kedua dengan indentasi sama.", fontsize=11)
+    page.insert_text((left, 400), "Paragraf setelah jeda vertikal besar.", fontsize=11)
+    data = document.tobytes()
+    document.close()
+    return data
+
+
+def test_editable_mode_keeps_block_positions(client):
+    """Editable mode rebuilds paragraphs but must keep where they sat.
+
+    Before this, every block became a left-aligned paragraph six points below
+    the previous one: the centred title and right-aligned date jumped to the
+    left margin, indented text lost its indent, and the 175-point gap before
+    the last paragraph collapsed, so the whole page looked shifted.
+    """
+    from docx import Document
+
+    job = _job(
+        client,
+        upload(
+            client,
+            "pdf-to-word",
+            [("positioned.pdf", _positioned_pdf())],
+            options={"mode": "auto", "ocr": "never"},
+        ),
+    )
+    document = Document(io.BytesIO(_download(client, job)))
+    paragraphs = {paragraph.text.strip(): paragraph for paragraph in document.paragraphs}
+
+    title = paragraphs["Laporan Bulanan"]
+    assert title.alignment == WD_ALIGN_PARAGRAPH.CENTER
+
+    date = paragraphs["9 Desember 2026"]
+    assert date.alignment == WD_ALIGN_PARAGRAPH.RIGHT
+
+    body = paragraphs["Paragraf pada margin kiri dokumen."]
+    assert body.paragraph_format.left_indent in (None, 0) or abs(
+        body.paragraph_format.left_indent.pt
+    ) < 2
+
+    for text in (
+        "Butir menjorok tiga puluh enam poin.",
+        "Butir kedua dengan indentasi sama.",
+    ):
+        indent = paragraphs[text].paragraph_format.left_indent
+        assert indent is not None and abs(indent.pt - 36) < 3, text
+
+    # The source gap is roughly 175 pt; it must survive as paragraph spacing
+    # instead of collapsing into the usual six-point paragraph gap.
+    after_gap = paragraphs["Paragraf setelah jeda vertikal besar."]
+    assert after_gap.paragraph_format.space_before is not None
+    assert after_gap.paragraph_format.space_before.pt > 100
 
 
 def test_editable_mode_embeds_jpeg_source_unchanged(client):
