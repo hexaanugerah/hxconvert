@@ -123,6 +123,26 @@ def _ordered_inputs(job_id: str) -> tuple[list, list[str], list[str | None]]:
     return job_inputs(job_id)
 
 
+def _discard_outputs_if_job_deleted(job_id: str) -> None:
+    """Remove results written by a worker whose job row was deleted meanwhile.
+
+    Deleting a job or an account removes its folders, but a conversion already
+    running may recreate the output folder and write its result after that
+    cleanup. The row is the source of truth: if it no longer exists, nothing
+    will ever serve this result, so drop it instead of leaking it on disk.
+    """
+    try:
+        with SessionLocal() as check_db:
+            exists = check_db.scalar(
+                select(ConversionJob.id).where(ConversionJob.id == job_id)
+            )
+    except Exception:  # pragma: no cover - cleanup must not break the worker
+        logger.exception("Could not verify job %s before output cleanup", job_id)
+        return
+    if exists is None:
+        remove_job_outputs(job_id)
+
+
 def _cancelled(db, job: ConversionJob, message: str) -> None:
     """Mark a job cancelled and drop its result, keeping uploads for retry."""
     record_outcome("cancelled")
@@ -589,6 +609,8 @@ def run_conversion_job(job_id: str) -> None:
                 logger.exception("Could not record failure for job %s", job_id)
         remove_job_outputs(job_id)
     finally:
+        if job is not None:
+            _discard_outputs_if_job_deleted(job_id)
         db.close()
 
 
@@ -667,7 +689,11 @@ def cleanup_expired_jobs() -> int:
                 select(ConversionJob).where(
                     ConversionJob.expires_at.is_not(None),
                     ConversionJob.expires_at < now,
-                    ConversionJob.status != "expired",
+                    # expires_at is set when the job is created, not when it
+                    # finishes. Expiring a queued or processing job would delete
+                    # its uploads before it ever ran (and could pull files out
+                    # from under a running conversion).
+                    ConversionJob.status.in_(("completed", "failed", "cancelled")),
                 )
             ).all()
         )
@@ -678,6 +704,15 @@ def cleanup_expired_jobs() -> int:
             job.cache_key = None
             job.output_path = None
             job.output_size = None
+            # Clear everything else that describes the deleted files, so an
+            # expired job does not keep advertising a ZIP or old previews.
+            job.output_filename = None
+            job.zip_path = None
+            job.zip_filename = None
+            job.batch_results_json = None
+            job.pages_json = None
+            job.page_count = None
+            job.warnings_json = None
             add_log(db, job.id, "expired", "Files were deleted according to the retention policy.")
             removed += 1
         if jobs:

@@ -6,6 +6,7 @@ error classes without importing FastAPI and the authentication stack.
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.errors import AppError
@@ -35,6 +36,16 @@ def register_exception_handlers(app: FastAPI) -> None:
             for err in exc.errors()
         ]
         return _error_response(422, "validation_error", "The request data is invalid.", details)
+
+    @app.exception_handler(IntegrityError)
+    async def _integrity_error(_request: Request, _exc: IntegrityError):
+        # A unique/foreign-key violation is a conflict with existing data, not
+        # an unexpected server failure.
+        return _error_response(
+            409,
+            "conflict",
+            "The request conflicts with existing data. Reload and try again.",
+        )
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_error(_request: Request, exc: StarletteHTTPException):

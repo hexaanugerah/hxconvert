@@ -401,7 +401,13 @@ def _bufferable(path: Path) -> bool:
 def _write_inner_zip(
     archive: zipfile.ZipFile, path: Path, folder: str
 ) -> None:
-    """Expand one inner ZIP into its own folder of the outer archive."""
+    """Expand one inner ZIP into its own folder of the outer archive.
+
+    Members above the in-memory buffer limit are streamed straight from the
+    inner archive into the outer one, so a single large result cannot be pulled
+    into memory in one piece.
+    """
+    limit = ZIP_BUFFER_MEMBER_MB * 1024 * 1024
     with zipfile.ZipFile(path) as inner:
         for info in inner.infolist():
             if info.is_dir():
@@ -409,7 +415,14 @@ def _write_inner_zip(
             safe_name = _safe_zip_member(info.filename)
             if not safe_name:
                 continue
-            _write_member(archive, f"{folder}/{safe_name}", inner.read(info))
+            member_name = f"{folder}/{safe_name}"
+            if info.file_size > limit:
+                with inner.open(info) as source, archive.open(
+                    member_name, "w", force_zip64=True
+                ) as destination:
+                    shutil.copyfileobj(source, destination, 1024 * 1024)
+                continue
+            _write_member(archive, member_name, inner.read(info))
 
 
 def _write_members(

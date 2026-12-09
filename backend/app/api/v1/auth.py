@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -76,10 +77,16 @@ def register(
         raise ConflictError("An account with that email already exists.")
     user = User(name=payload.name, email=payload.email, password_hash=hash_password(payload.password))
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Two concurrent registrations can both pass the SELECT above; the
+        # unique constraint is the real guard and must answer 409, not 500.
+        db.rollback()
+        raise ConflictError("An account with that email already exists.")
     db.refresh(user)
     _claim_guest_jobs(db, request, user)
-    token = create_access_token(user.id)
+    token = create_access_token(user.id, user.token_version)
     _set_auth_cookie(response, token)
     response.delete_cookie(GUEST_COOKIE)
     return AuthResponse(user=UserOut.model_validate(user), access_token=token)
@@ -100,14 +107,25 @@ def login(
     if not verify_password(payload.password, user.password_hash):
         raise AuthError("Email or password is incorrect.")
     _claim_guest_jobs(db, request, user)
-    token = create_access_token(user.id)
+    token = create_access_token(user.id, user.token_version)
     _set_auth_cookie(response, token)
     response.delete_cookie(GUEST_COOKIE)
     return AuthResponse(user=UserOut.model_validate(user), access_token=token)
 
 
 @router.post("/logout", status_code=204)
-def logout(response: Response):
+def logout(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    # A JWT stays valid until it expires, so deleting the cookie is not enough:
+    # a copied token would still work. Bumping the user's token version revokes
+    # every token issued before this logout.
+    user = get_optional_user(request, db)
+    if user is not None:
+        user.token_version = (user.token_version or 0) + 1
+        db.commit()
     response.delete_cookie(ACCESS_COOKIE, path="/")
     response.status_code = 204
     return response
@@ -143,7 +161,11 @@ def update_profile(
         if len(payload.name) < 2:
             raise ValidationAppError("Name must be at least 2 characters.")
         user.name = payload.name
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise ConflictError("That email is already in use.")
     db.refresh(user)
     return UserOut.model_validate(user)
 
@@ -183,14 +205,24 @@ def delete_account(
 @router.post("/change-password", status_code=204)
 def change_password(
     payload: ChangePasswordRequest,
+    response: Response,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     if not verify_password(payload.current_password, user.password_hash):
         raise AuthError("Your current password is incorrect.")
+    if verify_password(payload.new_password, user.password_hash):
+        raise ValidationAppError(
+            "Kata sandi baru harus berbeda dari kata sandi saat ini."
+        )
     user.password_hash = hash_password(payload.new_password)
+    # Revoke every existing token (including other devices), then hand the
+    # current session a fresh one so it does not get logged out too.
+    user.token_version = (user.token_version or 0) + 1
     db.commit()
-    return Response(status_code=204)
+    _set_auth_cookie(response, create_access_token(user.id, user.token_version))
+    response.status_code = 204
+    return response
 
 
 @router.get("/session", response_model=dict)

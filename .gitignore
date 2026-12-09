@@ -52,6 +52,8 @@ frontend/logs/
 htmlcov/
 backend/.pytest_cache/
 frontend/coverage/
+frontend/test-results/
+frontend/playwright-report/
 
 # TypeScript build info
 frontend/tsconfig.tsbuildinfo

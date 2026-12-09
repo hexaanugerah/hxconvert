@@ -2,11 +2,23 @@ import type { Metadata } from "next";
 
 import { Converter } from "@/components/converter";
 import { PdfEditor } from "@/components/pdf-editor";
+import { PdfPageManager } from "@/components/pdf-page-manager";
 import { getToolForMetadata } from "@/lib/tool-catalog";
 
 interface PageProps {
   params: Promise<{ toolId: string }>;
 }
+
+// These entry points share the visual page organizer. The old tools remain
+// available through the API, but the browser sends them to the same workspace
+// so deleting, reordering, and rotating pages always happens on thumbnails
+// instead of a blind comma-separated page list.
+const PAGE_MANAGER_TOOLS = new Set([
+  "organize-pdf",
+  "remove-pages",
+  "reorder-pdf",
+  "rotate-pdf",
+]);
 
 function fallbackLabel(toolId: string): string {
   return toolId
@@ -33,5 +45,6 @@ export default async function ConvertToolPage({ params }: PageProps) {
   // Editing posts a structured element list instead of a plain option form, so
   // it has its own workspace rather than the generic converter UI.
   if (toolId === "edit-pdf") return <PdfEditor />;
+  if (PAGE_MANAGER_TOOLS.has(toolId)) return <PdfPageManager toolId={toolId} />;
   return <Converter toolId={toolId} />;
 }

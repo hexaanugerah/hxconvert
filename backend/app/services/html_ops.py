@@ -5,6 +5,7 @@ from io import BytesIO
 from pathlib import Path
 import re
 
+from app.core.config import settings
 from app.core.errors import ConversionError, ValidationAppError
 from app.services.base import ConversionContext, ConversionResult
 
@@ -51,6 +52,22 @@ def _escape(text: str) -> str:
     )
 
 
+def _resource_policy(base_dir: Path | None):
+    """Deny remote fetches from uploaded HTML while still allowing local assets.
+
+    ``ResourceAccessPolicy.server`` confines local reads to the document folder
+    and turns on the resource/time limits. Remote URLs are disabled outright:
+    an uploaded HTML file must not turn the server into a public URL fetcher.
+    """
+    from xhtml2pdf.config.resources import ResourceAccessPolicy
+
+    return ResourceAccessPolicy.server(
+        base_dir=base_dir,
+        allow_remote=False,
+        max_document_bytes=settings.max_upload_mb * 1024 * 1024,
+    )
+
+
 def render_html_to_pdf(html: str, destination: Path, base_dir: Path | None = None) -> Path:
     try:
         from xhtml2pdf import pisa
@@ -64,6 +81,7 @@ def render_html_to_pdf(html: str, destination: Path, base_dir: Path | None = Non
             dest=result,
             encoding="utf-8",
             path=str(base_dir) if base_dir else None,
+            resource_policy=_resource_policy(base_dir),
         )
     except Exception as exc:
         raise ConversionError(f"The HTML could not be rendered to PDF: {exc}") from exc

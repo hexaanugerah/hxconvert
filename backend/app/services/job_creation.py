@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import json
+import math
 import threading
 import time
 
@@ -94,6 +95,20 @@ def enforce_daily_quota(
         )
 
 
+_TRUE_STRINGS = {"1", "true", "yes", "on"}
+
+
+def _as_bool(value: object) -> bool:
+    """Coerce a checkbox option, including the string forms JSON/form clients send.
+
+    ``bool("false")`` is True in Python, which would silently turn an explicit
+    opt-out into an opt-in (for example ``allow_copying: "false"``).
+    """
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUE_STRINGS
+    return bool(value)
+
+
 def validate_options(tool: ToolSpec, raw: dict) -> dict:
     """Keep only declared options and coerce/validate their values."""
     resolved: dict = {}
@@ -103,12 +118,15 @@ def validate_options(tool: ToolSpec, raw: dict) -> dict:
             continue
         value = raw[option.name]
         if option.type == "checkbox":
-            resolved[option.name] = bool(value)
+            resolved[option.name] = _as_bool(value)
         elif option.type == "number":
             try:
-                number = int(float(value))
+                parsed = float(value)
             except (TypeError, ValueError):
                 raise ValidationAppError(f"Opsi '{option.label}' harus berupa angka.")
+            if not math.isfinite(parsed):
+                raise ValidationAppError(f"Opsi '{option.label}' harus berupa angka.")
+            number = int(parsed)
             if option.min is not None:
                 number = max(option.min, number)
             if option.max is not None:
@@ -116,7 +134,12 @@ def validate_options(tool: ToolSpec, raw: dict) -> dict:
             resolved[option.name] = number
         elif option.type == "select":
             allowed = {choice["value"] for choice in option.choices}
-            resolved[option.name] = value if value in allowed else option.default
+            # A list/dict is unhashable and used to raise a TypeError (HTTP 500)
+            # instead of falling back to the default like any other bad value.
+            if isinstance(value, (str, int, float, bool)) and value in allowed:
+                resolved[option.name] = value
+            else:
+                resolved[option.name] = option.default
         elif option.type == "json":
             # The PDF editor sends its element list as JSON; it can be larger
             # than a normal text option, but stays bounded. Truncating the

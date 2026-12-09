@@ -197,7 +197,8 @@ dipakai. Alasannya ada di `unavailable_reason`.
 
 PDF: `pdf-to-word`, `pdf-to-excel`, `pdf-to-pptx`, `pdf-to-images`, `merge-pdf`,
 `split-pdf`, `rotate-pdf`, `compress-pdf`, `extract-text`, `extract-tables`,
-`add-page-numbers`, `add-watermark`, `remove-pages`, `reorder-pdf`.
+`add-page-numbers`, `add-watermark`, `remove-pages`, `reorder-pdf`,
+`extract-pages`, `crop-pages`, `resize-pages`, `organize-pdf`.
 
 Word: `docx-to-pdf`, `docx-to-txt`, `docx-to-html`, `docx-to-markdown`,
 `txt-to-docx`, `markdown-to-docx`, `merge-docx`, `clean-docx`.
@@ -209,6 +210,38 @@ PowerPoint: `pptx-to-pdf`, `pptx-to-images` (memerlukan LibreOffice).
 Gambar & OCR: `image-to-pdf`, `convert-image`, `image-ocr`, `pdf-ocr-to-word`.
 
 Teks & Web: `html-to-pdf`, `txt-to-pdf`, `markdown-to-pdf`.
+
+### Pengelola halaman visual (`organize-pdf`)
+
+`organize-pdf` menerima satu PDF sebagai berkas pertama, lalu hingga sembilan PDF
+atau gambar tambahan. Opsi `operations` bersifat tersembunyi dari katalog tetapi
+tetap divalidasi oleh server. Isinya adalah manifes urutan halaman:
+
+```json
+{
+  "operations": {
+    "pages": [
+      { "source": 0, "page": 3, "rotate": 90 },
+      { "blank": true, "width": 595.28, "height": 841.89, "rotate": 0 },
+      { "source": 1, "page": 1, "rotate": 270 }
+    ]
+  }
+}
+```
+
+- `source` adalah indeks berkas pada urutan unggahan (0 = PDF pertama).
+- `page` adalah nomor halaman 1-based di dalam berkas sumber.
+- `blank: true` membuat halaman kosong; `width`/`height` dalam poin (opsional).
+- `rotate` hanya menerima 0, 90, 180, atau 270 derajat dan ditambahkan ke rotasi
+  halaman sumber.
+- Setiap halaman sumber boleh dipakai lebih dari sekali. Halaman yang tidak
+  dicantumkan akan dihapus dari hasil, sehingga manifes juga menjadi urutan akhir.
+- Batas manifes adalah 3000 halaman. Gambar ditempatkan pada halaman A4 dengan
+  rasio aspek dipertahankan.
+
+Frontend memakai kontrak ini untuk `/convert/organize-pdf`, `/convert/remove-pages`,
+`/convert/reorder-pdf`, dan `/convert/rotate-pdf`. Ketiga URL lama tetap tersedia
+sebagai pintu masuk pengelola visual yang sama.
 
 Opsi yang tidak dideklarasikan alat akan diabaikan. Nilai select di luar pilihan
 jatuh ke default; angka di-clamp ke `min`/`max`.

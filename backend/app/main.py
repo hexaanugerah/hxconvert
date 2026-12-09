@@ -112,7 +112,7 @@ app.include_router(word.router, prefix=api)
 app.include_router(metrics.router, prefix=api)
 
 
-@app.get("/api/v1/health", response_model=HealthOut, tags=["health"])
+@app.get(f"{api}/health", response_model=HealthOut, tags=["health"])
 def health():
     database = "ok"
     try:

@@ -25,6 +25,12 @@ export function getJob(jobId: string): Promise<ConversionJob> {
   return apiFetch<ConversionJob>(`/api/v1/conversions/${jobId}`);
 }
 
+export function cancelJob(jobId: string): Promise<ConversionJob> {
+  return apiFetch<ConversionJob>(`/api/v1/conversions/${jobId}/cancel`, {
+    method: "POST",
+  });
+}
+
 export interface HistoryParams {
   page?: number;
   pageSize?: number;

@@ -517,6 +517,36 @@ TOOLS: tuple[ToolSpec, ...] = (
         ),
     ),
     ToolSpec(
+        id="organize-pdf",
+        label="Atur Halaman PDF",
+        description=(
+            "Hapus, urutkan ulang, putar, dan sisipkan halaman PDF dengan pratinjau "
+            "visual. Halaman dari PDF atau gambar lain bisa digabungkan ke posisi mana pun."
+        ),
+        category="manage",
+        inputs=(".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"),
+        output="pdf",
+        output_filename="organized",
+        multiple=True,
+        min_files=1,
+        max_files=10,
+        handler=pdf_ops.organize_pdf,
+        options=(
+            ToolOption(
+                name="operations",
+                label="Susunan halaman",
+                type="json",
+                default="{}",
+                hidden=True,
+                help="Diisi otomatis oleh pengelola halaman PDF di aplikasi.",
+            ),
+        ),
+        processing_note=(
+            "Isi halaman disalin ke dokumen baru tanpa diubah. Gambar yang disisipkan "
+            "ditempatkan pada halaman A4 dengan rasio aspek dipertahankan."
+        ),
+    ),
+    ToolSpec(
         id="remove-pages",
         label="Hapus Halaman",
         description="Hapus halaman tertentu dari PDF.",

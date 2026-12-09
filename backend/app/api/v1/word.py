@@ -265,7 +265,10 @@ async def save_word_document(
             raise ValidationAppError("Isi paragraf harus berupa teks.")
         _set_paragraph_text(paragraphs[index], text)
     for text in raw_additions:
-        document.add_paragraph(text)
+        # An untouched "Tambah paragraf" row must not become a real empty
+        # paragraph in the saved document.
+        if text.strip():
+            document.add_paragraph(text)
 
     _remove_editing_protection(document)
 

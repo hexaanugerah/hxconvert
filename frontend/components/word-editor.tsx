@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { API_URL, apiFetch, getToken } from "@/lib/api";
+import { countWordChanges, pendingAddedTexts } from "@/lib/word-editor-state";
 
 interface WordParagraph {
   index: number;
@@ -51,11 +52,8 @@ export function WordEditor() {
   const [error, setError] = useState<string | null>(null);
 
   const changedCount = useMemo(
-    () => Object.keys(changes).filter((key) => {
-      const paragraph = documentView?.paragraphs[Number(key)];
-      return paragraph && changes[Number(key)] !== paragraph.text;
-    }).length + additions.length,
-    [additions.length, changes, documentView],
+    () => countWordChanges(documentView?.paragraphs, changes, additions),
+    [additions, changes, documentView],
   );
 
   async function openFile(selected: File | undefined) {
@@ -96,7 +94,7 @@ export function WordEditor() {
     const form = new FormData();
     form.append("file", file, file.name);
     form.append("changes", JSON.stringify(edits));
-    form.append("additions", JSON.stringify(additions.map((item) => item.text)));
+    form.append("additions", JSON.stringify(pendingAddedTexts(additions)));
     const headers = new Headers();
     const token = getToken();
     if (token) headers.set("Authorization", `Bearer ${token}`);

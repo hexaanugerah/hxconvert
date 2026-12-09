@@ -1,6 +1,9 @@
 """PDF manipulation tools: merge, split, rotate, compress, numbers, watermark, reorder."""
 from __future__ import annotations
 
+import io
+import json
+import math
 import re
 from pathlib import Path
 import zipfile
@@ -13,6 +16,7 @@ from app.services.capabilities import ocr_available
 from app.services.ocr import ocr_pdf_page
 
 MAX_PAGES = 2000
+MAX_ORGANIZED_PAGES = 3000
 
 
 def _open_pdf(path: Path) -> fitz.Document:
@@ -344,6 +348,187 @@ def reorder_pdf(ctx: ConversionContext) -> ConversionResult:
     finally:
         doc.close()
     return ConversionResult(output, "reordered.pdf", "application/pdf")
+
+
+def _organize_operations(raw: object) -> list[dict]:
+    """Parse the page manifest sent by the visual page organizer."""
+    if isinstance(raw, dict):
+        payload = raw
+    else:
+        try:
+            payload = json.loads(str(raw or "{}"))
+        except ValueError as exc:
+            raise ValidationAppError(
+                "Data susunan halaman tidak valid. Muat ulang halaman lalu coba lagi."
+            ) from exc
+    if not isinstance(payload, dict):
+        raise ValidationAppError("Data susunan halaman harus berupa objek JSON.")
+    entries = payload.get("pages")
+    if not isinstance(entries, list) or not entries:
+        raise ValidationAppError("Susunan halaman kosong. Sisakan minimal satu halaman.")
+    if len(entries) > MAX_ORGANIZED_PAGES:
+        raise ValidationAppError(
+            f"Susunan halaman melebihi batas {MAX_ORGANIZED_PAGES} halaman."
+        )
+    pages: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValidationAppError("Data susunan halaman tidak valid.")
+        pages.append(entry)
+    return pages
+
+
+def _organize_int(value: object, default: int) -> int:
+    try:
+        parsed = float(str(value))
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    try:
+        return int(parsed)
+    except (OverflowError, ValueError):
+        return default
+
+
+def _organize_float(value: object, default: float) -> float:
+    try:
+        parsed = float(str(value))
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return parsed
+
+
+def _organize_rotation(value: object) -> int:
+    rotation = _organize_int(value, 0) % 360
+    if rotation not in (0, 90, 180, 270):
+        raise ValidationAppError("Rotasi halaman harus 0, 90, 180, atau 270 derajat.")
+    return rotation
+
+
+def _organize_image_page(
+    out: fitz.Document, path: Path, rotation: int, display_name: str | None = None
+) -> None:
+    """Place an uploaded image on an A4 page, keeping its aspect ratio."""
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(path) as opened:
+            image = ImageOps.exif_transpose(opened)
+            width, height = image.size
+            if width <= 0 or height <= 0:
+                raise ValueError("empty image")
+            if image.mode not in ("RGB", "RGBA"):
+                image = image.convert(
+                    "RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB"
+                )
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
+            stream = buffer.getvalue()
+    except Exception as exc:
+        raise ValidationAppError(
+            f"Gambar '{display_name or path.name}' tidak dapat dibaca untuk disisipkan ke PDF."
+        ) from exc
+
+    page_width, page_height = (595.28, 841.89)
+    if width > height:
+        page_width, page_height = page_height, page_width
+    page = out.new_page(width=page_width, height=page_height)
+    margin = 18.0
+    target = fitz.Rect(
+        margin,
+        margin,
+        max(margin + 1, page_width - margin),
+        max(margin + 1, page_height - margin),
+    )
+    page.insert_image(target, stream=stream, keep_proportion=True)
+    if rotation:
+        page.set_rotation((page.rotation + rotation) % 360)
+
+
+def organize_pdf(ctx: ConversionContext) -> ConversionResult:
+    """Rebuild a PDF from a visual page manifest.
+
+    Each manifest entry copies one page from an uploaded source, or creates a
+    blank page, in the given order. Rotation is applied on top of the source
+    page's existing rotation, so deleted, reordered, rotated, and inserted
+    pages all end up in one result without changing the original uploads.
+    """
+    if not ctx.inputs or ctx.inputs[0].suffix.lower() != ".pdf":
+        raise ValidationAppError("Berkas pertama harus berupa PDF.")
+    entries = _organize_operations(ctx.options.get("operations"))
+
+    documents: dict[int, fitz.Document] = {}
+    output = fitz.open()
+    warnings: list[str] = []
+    used_images = False
+    try:
+        for entry in entries:
+            rotation = _organize_rotation(entry.get("rotate", 0))
+            if bool(entry.get("blank")):
+                width = max(
+                    36.0, min(14400.0, _organize_float(entry.get("width"), 595.28))
+                )
+                height = max(
+                    36.0, min(14400.0, _organize_float(entry.get("height"), 841.89))
+                )
+                page = output.new_page(width=width, height=height)
+                if rotation:
+                    page.set_rotation(rotation)
+                continue
+
+            source = _organize_int(entry.get("source", 0), -1)
+            if source < 0 or source >= len(ctx.inputs):
+                raise ValidationAppError(
+                    "Susunan halaman merujuk berkas sumber yang tidak diunggah."
+                )
+            path = ctx.inputs[source]
+            # The stored file name is a UUID; show the name the user uploaded.
+            display_name = (
+                ctx.original_names[source]
+                if source < len(ctx.original_names) and ctx.original_names[source]
+                else path.name
+            )
+            if path.suffix.lower() == ".pdf":
+                document = documents.get(source)
+                if document is None:
+                    document = _open_pdf(path)
+                    documents[source] = document
+                page_number = _organize_int(entry.get("page", 1), -1)
+                if page_number < 1 or page_number > document.page_count:
+                    raise ValidationAppError(
+                        f"Halaman {page_number} di luar jangkauan berkas '{display_name}'."
+                    )
+                output.insert_pdf(
+                    document,
+                    from_page=page_number - 1,
+                    to_page=page_number - 1,
+                )
+                if rotation:
+                    page = output[-1]
+                    page.set_rotation((page.rotation + rotation) % 360)
+            else:
+                used_images = True
+                _organize_image_page(output, path, rotation, display_name)
+
+        if output.page_count == 0:
+            raise ValidationAppError("Tidak ada halaman yang dapat disusun.")
+        output_path = ctx.workdir / "organized.pdf"
+        output.save(output_path, garbage=4, deflate=True)
+    finally:
+        for document in documents.values():
+            document.close()
+        output.close()
+
+    if used_images:
+        warnings.append(
+            "Gambar disisipkan pada halaman A4 dengan rasio aspek dipertahankan."
+        )
+    return ConversionResult(
+        output_path, "organized.pdf", "application/pdf", warnings
+    )
 
 
 PAGE_DIMENSIONS: dict[str, tuple[float, float]] = {

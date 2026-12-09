@@ -10,6 +10,7 @@ from docx.oxml.ns import qn
 from docx.shared import Pt
 from docx.table import Table
 from docx.text.paragraph import Paragraph
+from docx.text.run import Run
 
 from app.core.errors import ConversionError
 from app.services.base import ConversionContext, ConversionResult
@@ -37,6 +38,21 @@ def iter_block_items(document: Document):
             yield Paragraph(child, document)
         elif child.tag == qn("w:tbl"):
             yield Table(child, document)
+
+
+def _paragraph_runs(paragraph: Paragraph) -> list[Run]:
+    """Runs that make up the paragraph, including text inside hyperlinks.
+
+    ``Paragraph.runs`` only yields direct ``w:r`` children, so hyperlink text
+    was silently dropped from the Markdown output.
+    """
+    runs: list[Run] = []
+    for child in paragraph._p:
+        if child.tag == qn("w:r"):
+            runs.append(Run(child, paragraph))
+        elif child.tag == qn("w:hyperlink"):
+            runs.extend(Run(run, paragraph) for run in child.iter(qn("w:r")))
+    return runs
 
 
 def _run_markdown(run) -> str:
@@ -410,7 +426,7 @@ def docx_to_markdown(ctx: ConversionContext) -> ConversionResult:
                 lines.extend(["", table, ""])
             continue
 
-        text = "".join(_run_markdown(run) for run in block.runs).strip() or block.text.strip()
+        text = "".join(_run_markdown(run) for run in _paragraph_runs(block)).strip() or block.text.strip()
         if not text:
             continue
         style = (block.style.name or "").lower()

@@ -3,6 +3,28 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
+def _clean_name(value: str) -> str:
+    """Collapse whitespace, then enforce the length on the cleaned name.
+
+    ``min_length`` runs before this validator, so ``" a"`` used to pass and be
+    stored as the single character ``"a"``.
+    """
+    cleaned = " ".join(value.split())
+    if len(cleaned) < 2:
+        raise ValueError("Name must be at least 2 characters.")
+    return cleaned
+
+
+def _validate_password(value: str) -> str:
+    if value.strip() != value:
+        raise ValueError("Password cannot start or end with spaces.")
+    if not any(character.isalpha() for character in value) or not any(
+        character.isdigit() for character in value
+    ):
+        raise ValueError("Password must contain letters and numbers.")
+    return value
+
+
 class RegisterRequest(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     email: EmailStr
@@ -11,10 +33,7 @@ class RegisterRequest(BaseModel):
     @field_validator("name")
     @classmethod
     def _clean_name(cls, value: str) -> str:
-        value = " ".join(value.split())
-        if not value:
-            raise ValueError("Name cannot be empty.")
-        return value
+        return _clean_name(value)
 
     @field_validator("email")
     @classmethod
@@ -24,11 +43,7 @@ class RegisterRequest(BaseModel):
     @field_validator("password")
     @classmethod
     def _password_strength(cls, value: str) -> str:
-        if value.strip() != value:
-            raise ValueError("Password cannot start or end with spaces.")
-        if value.isdigit() or value.isalpha():
-            raise ValueError("Password must contain letters and numbers.")
-        return value
+        return _validate_password(value)
 
 
 class LoginRequest(BaseModel):
@@ -57,7 +72,7 @@ class UpdateProfileRequest(BaseModel):
     @field_validator("name")
     @classmethod
     def _clean_name(cls, value: str | None) -> str | None:
-        return " ".join(value.split()) if value else value
+        return _clean_name(value) if value else value
 
 
 class DeleteAccountRequest(BaseModel):
@@ -73,9 +88,7 @@ class ChangePasswordRequest(BaseModel):
     @field_validator("new_password")
     @classmethod
     def _strength(cls, value: str) -> str:
-        if value.isdigit() or value.isalpha():
-            raise ValueError("Password must contain letters and numbers.")
-        return value
+        return _validate_password(value)
 
 
 class UserOut(BaseModel):

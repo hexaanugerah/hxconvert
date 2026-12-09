@@ -32,23 +32,24 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def create_access_token(user_id: str) -> str:
+def create_access_token(user_id: str, token_version: int = 0) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": user_id,
+        "ver": int(token_version or 0),
         "iat": now,
         "exp": now + timedelta(minutes=settings.access_token_expire_minutes),
     }
     return jwt.encode(payload, settings.secret_key, algorithm=ALGORITHM)
 
 
-def decode_access_token(token: str) -> str | None:
+def decode_access_token(token: str) -> dict | None:
     try:
         payload = jwt.decode(token, settings.secret_key, algorithms=[ALGORITHM])
     except jwt.PyJWTError:
         return None
     subject = payload.get("sub")
-    return subject if isinstance(subject, str) else None
+    return payload if isinstance(subject, str) else None
 
 
 def _token_from_request(request: Request) -> str | None:
@@ -62,10 +63,21 @@ def get_optional_user(request: Request, db: Session = Depends(get_db)) -> User |
     token = _token_from_request(request)
     if not token:
         return None
-    user_id = decode_access_token(token)
-    if not user_id:
+    payload = decode_access_token(token)
+    if not payload:
         return None
-    return db.get(User, user_id)
+    user_id = payload.get("sub")
+    user = db.get(User, user_id) if isinstance(user_id, str) else None
+    if user is None:
+        return None
+    try:
+        token_version = int(payload.get("ver", 0))
+    except (TypeError, ValueError):
+        return None
+    if int(user.token_version or 0) != token_version:
+        # Logged out or the password changed: this token was revoked.
+        return None
+    return user
 
 
 def get_current_user(user: User | None = Depends(get_optional_user)) -> User:

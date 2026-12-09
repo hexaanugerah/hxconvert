@@ -398,10 +398,17 @@ def _svg_color(value) -> str:
         return "none"
 
 
-def extract_page_drawings(page: fitz.Page, limit: int = 2000) -> list[dict]:
-    """Return page vector paths with enough style data for hit testing/editing."""
+def extract_page_drawings(
+    page: fitz.Page, limit: int = 2000, drawings: list | None = None
+) -> list[dict]:
+    """Return page vector paths with enough style data for hit testing/editing.
+
+    ``drawings`` lets a caller that has already decoded the page's paths reuse
+    them instead of asking PyMuPDF to decode every vector a second time.
+    """
+    source = page.get_drawings() if drawings is None else drawings
     result: list[dict] = []
-    for index, drawing in enumerate(page.get_drawings()[:limit]):
+    for index, drawing in enumerate(source[:limit]):
         path = _drawing_path(drawing.get("items") or [])
         rect = fitz.Rect(drawing.get("rect") or page.rect)
         if not path or rect.is_empty:

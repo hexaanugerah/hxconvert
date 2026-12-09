@@ -22,14 +22,14 @@ tidak tersedia ditandai **tidak tersedia** beserta alasannya.
 | Ukuran & orientasi halaman | Dipertahankan per halaman: PDF → Word memakai section terpisah untuk ukuran campuran; Word → PDF membaca page setup; gambar → PDF menjaga rasio |
 | Pratinjau multi-halaman | Semua halaman PDF/gambar dirender; API menyediakan URL pratinjau nyata per halaman |
 | PDF → Excel / PowerPoint / gambar | Selesai |
-| Alat PDF lain | Merge, split, rotate, compress, ekstrak teks, ekstrak tabel, nomor halaman, watermark, hapus halaman, urutkan halaman |
+| Alat PDF lain | Merge, split, rotate, compress, ekstrak teks, ekstrak tabel, nomor halaman, watermark, hapus halaman, urutkan halaman, dan pengelola halaman visual (hapus/urutkan/putar/sisipkan) |
 | Word | DOCX → PDF/TXT/HTML/Markdown, TXT/Markdown → DOCX, merge, rapikan format |
 | Word → PDF | **Microsoft Word Automation** sebagai renderer referensi di Windows (pagination, font, header/footer, tabel, gambar); LibreOffice lalu HTML sebagai fallback dengan peringatan |
 | Excel | XLSX → PDF/CSV/HTML, CSV → XLSX |
 | PowerPoint | PPTX → PDF/gambar **(memerlukan LibreOffice)** |
 | Gambar & OCR | Konversi JPG/PNG/WebP, gambar → PDF, OCR gambar, PDF pindai → DOCX |
 | Keamanan berkas | Validasi isi (magic bytes), nama acak, batas ukuran/jumlah, timeout, akses per pemilik, retensi |
-| Pengujian | 116 tes backend lulus (termasuk fidelitas gambar/Word, multi-halaman, pratinjau, batch, alat PDF/gambar baru, konversi nyata, dan kontrol akses) |
+| Pengujian | 239 tes backend lulus (termasuk fidelitas gambar/Word, multi-halaman, pratinjau, batch, alat PDF/gambar baru, konversi nyata, dan kontrol akses) |
 | Build frontend | `tsc --noEmit` dan `next build` (standalone) lulus |
 | Deployment | Docker Compose produksi (Postgres, nginx, certbot) + opsi Vercel/Railway/TiDB Cloud di `docs/DEPLOY_VERCEL_RAILWAY_TIDB.md` |
 | Verifikasi UI | Konversi PDF→Word diuji melalui browser headless terhadap backend asli |
@@ -193,7 +193,8 @@ UI atau `GET /api/v1/formats`. Ringkasannya:
 ### PDF
 `pdf-to-word`, `pdf-to-excel`, `pdf-to-pptx`, `pdf-to-images`, `merge-pdf`,
 `split-pdf`, `rotate-pdf`, `compress-pdf`, `extract-text`, `extract-tables`,
-`add-page-numbers`, `add-watermark`, `remove-pages`, `reorder-pdf`.
+`add-page-numbers`, `add-watermark`, `remove-pages`, `reorder-pdf`,
+`extract-pages`, `crop-pages`, `resize-pages`, `organize-pdf`.
 
 ### Word
 `docx-to-pdf`, `docx-to-txt`, `docx-to-html`, `docx-to-markdown`, `txt-to-docx`,
@@ -302,6 +303,7 @@ Mencakup:
 - Excel → CSV (satu & banyak lembar), CSV → Excel, Excel → HTML/PDF.
 - Gambar → PDF, konversi JPG, OCR gambar, PDF pindai → Word (OCR).
 - Merge/split PDF, rotate, nomor halaman, watermark, kompres, hapus/urutkan halaman, ekstrak teks/tabel.
+- Pengelola halaman visual: hapus, urutkan ulang, putar, sisipkan halaman dari PDF/gambar, dan halaman kosong melalui manifes `organize-pdf`.
 - Berkas kosong/rusak, ekstensi tidak didukung, isi tidak cocok dengan ekstensi, ukuran melebihi batas.
 - PDF 1/8/12 halaman: jumlah halaman, urutan 1..N, dan pratinjau yang dapat diakses; isi semua halaman masuk ke DOCX.
 - Delapan gambar sekaligus (nama berkas sama, dimensi/orientasi berbeda): urutan, rasio aspek, nama tidak tertimpa.

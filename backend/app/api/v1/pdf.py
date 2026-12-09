@@ -51,17 +51,20 @@ async def pdf_drawings(
         if doc.needs_pass:
             raise ValidationAppError("PDF ini dilindungi kata sandi.")
         page_count = min(doc.page_count, 20)
-        return {
-            "pages": [
+        pages = []
+        for index in range(page_count):
+            page = doc[index]
+            # Decode the page's vector paths once and reuse them for both the
+            # serialised shapes and the truncation flag.
+            drawings = page.get_drawings()
+            pages.append(
                 {
                     "page": index + 1,
-                    "drawings": extract_page_drawings(doc[index]),
-                    "truncated": len(doc[index].get_drawings()) > 2000,
+                    "drawings": extract_page_drawings(page, drawings=drawings),
+                    "truncated": len(drawings) > 2000,
                 }
-                for index in range(page_count)
-            ],
-            "page_count": doc.page_count,
-        }
+            )
+        return {"pages": pages, "page_count": doc.page_count}
     finally:
         doc.close()
 

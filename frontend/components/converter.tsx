@@ -32,10 +32,11 @@ import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { API_URL, downloadJobFile } from "@/lib/api";
+import { isTerminalStatus } from "@/lib/job-status";
 import { TOOL_ICONS } from "@/lib/tools";
 import { cn, extensionOf, formatBytes } from "@/lib/utils";
 import { findTool, getFormats } from "@/services/formats";
-import { createConversion, getJob } from "@/services/conversions";
+import { cancelJob, createConversion, getJob } from "@/services/conversions";
 import { usePendingFileStore } from "@/store/pending-file";
 import type { ConversionJob, ConversionPage, Tool, ToolOption } from "@/types";
 
@@ -65,6 +66,7 @@ function stageLabel(stage: string | null | undefined, status: string): string {
   }
   if (status === "completed") return "Selesai";
   if (status === "failed") return "Gagal";
+  if (status === "cancelled") return "Dibatalkan";
   if (status === "expired") return "Kedaluwarsa";
   return "Menunggu";
 }
@@ -83,10 +85,6 @@ function submitLabel(tool: Tool): string {
   // using the label avoids telling users they are "converting" a PDF they are
   // actually merging.
   return tool.id.includes("-to-") ? `Konversi ${tool.label}` : tool.label;
-}
-
-function terminal(status: string | undefined): boolean {
-  return status === "completed" || status === "failed" || status === "expired";
 }
 
 const PAPER_SIZES: [number, number, string][] = [
@@ -145,10 +143,19 @@ export function Converter({ toolId }: { toolId: string }) {
     queryKey: ["conversion", jobId],
     queryFn: () => getJob(jobId as string),
     enabled: Boolean(jobId),
-    refetchInterval: (query) => (terminal(query.state.data?.status) ? false : 500),
+    refetchInterval: (query) =>
+      isTerminalStatus(query.state.data?.status) ? false : 500,
   });
 
   const job = jobQuery.data;
+
+  const cancelMutation = useMutation({
+    mutationFn: () => cancelJob(jobId as string),
+    onSuccess: () => void jobQuery.refetch(),
+    onError: (error: Error) => {
+      toast.error("Tidak dapat membatalkan proses", { description: error.message });
+    },
+  });
 
   useEffect(() => {
     if (!jobId) return;
@@ -455,7 +462,7 @@ export function Converter({ toolId }: { toolId: string }) {
               "fixed inset-x-3 bottom-3 z-30 space-y-2 rounded-xl border bg-background/95 p-2.5 shadow-lg backdrop-blur sm:p-3 lg:sticky lg:inset-x-auto lg:bottom-3 lg:z-20 lg:shadow-md",
               // Once a job finished, the status card owns the next actions, so the
               // bottom bar would only cover the result on small screens.
-              terminal(job?.status) && "hidden lg:block",
+              isTerminalStatus(job?.status) && "hidden lg:block",
             )}
           >
             {formError && (
@@ -580,6 +587,35 @@ export function Converter({ toolId }: { toolId: string }) {
                           setiap berkas berbeda dan tidak diukur sebelumnya.
                         </p>
                       )}
+                      <Button
+                        variant="outline"
+                        className="w-full"
+                        onClick={() => cancelMutation.mutate()}
+                        disabled={cancelMutation.isPending}
+                      >
+                        {cancelMutation.isPending ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <XCircle className="h-4 w-4" />
+                        )}
+                        Batalkan
+                      </Button>
+                    </div>
+                  )}
+
+                  {job.status === "cancelled" && (
+                    <div className="space-y-3">
+                      <div className="rounded-lg border border-muted bg-muted/30 p-3 text-sm">
+                        Proses dibatalkan. Berkas pilihan Anda masih ada di halaman ini.
+                      </div>
+                      <Button
+                        className="w-full"
+                        onClick={() => { setJobId(null); mutation.mutate(); }}
+                        disabled={mutation.isPending}
+                      >
+                        <RotateCcw className="h-4 w-4" /> Coba lagi
+                      </Button>
+                      <Button variant="ghost" className="w-full" onClick={reset}>Pilih berkas lain</Button>
                     </div>
                   )}
 
