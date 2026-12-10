@@ -23,7 +23,11 @@ from app.schemas.conversion import ConversionJobOut
 from app.services.capabilities import ocr_available
 from app.services.job_creation import create_job
 from app.services.ocr import ocr_pdf_page_lines
-from app.services.pdf_editor import _remove_page_graphics, extract_page_drawings
+from app.services.pdf_editor import (
+    _remove_page_graphics,
+    extract_page_drawings,
+    normalise_page_rotation,
+)
 from app.workers.dispatcher import run_queued_job
 
 router = APIRouter(prefix="/pdf", tags=["pdf"])
@@ -50,10 +54,13 @@ async def pdf_drawings(
     try:
         if doc.needs_pass:
             raise ValidationAppError("PDF ini dilindungi kata sandi.")
-        page_count = min(doc.page_count, 20)
+        page_count = min(doc.page_count, 50)
         pages = []
         for index in range(page_count):
             page = doc[index]
+            # Paths are returned in displayed page space, matching the page
+            # image and the element coordinates used by the editor.
+            normalise_page_rotation(page)
             # Decode the page's vector paths once and reuse them for both the
             # serialised shapes and the truncation flag.
             drawings = page.get_drawings()
@@ -93,6 +100,7 @@ async def pdf_background_without_shapes(
         if page_number < 1 or page_number > doc.page_count:
             raise ValidationAppError("Nomor halaman PDF tidak valid.")
         page = doc[page_number - 1]
+        normalise_page_rotation(page)
         _remove_page_graphics(page)
         pixmap = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
         return Response(content=pixmap.tobytes("png"), media_type="image/png")
@@ -146,9 +154,12 @@ async def ocr_page_layout(
                 "rapidocr-onnxruntime untuk mendeteksi teks pada PDF pindai."
             )
         page = doc[page_number - 1]
-        if page.rotation % 360:
+        # OCR works on the rendered page. Flatten /Rotate first so its boxes
+        # line up with the page image and the editor's pointer coordinates.
+        if page.rotation % 360 and not normalise_page_rotation(page):
             raise ValidationAppError(
-                "Halaman ini diputar, sehingga OCR per halaman belum didukung."
+                "Rotasi halaman tidak dapat diluruskan untuk OCR. "
+                "Silakan putar halaman dari aplikasi lain lalu coba lagi."
             )
         lines = await asyncio.to_thread(
             ocr_pdf_page_lines, page, language=language or "eng+ind", dpi=200

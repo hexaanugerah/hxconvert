@@ -247,6 +247,24 @@ def _page_index(raw: object, total: int) -> int:
     return page - 1
 
 
+def normalise_page_rotation(page: fitz.Page) -> bool:
+    """Bake a page's /Rotate into its content and reset the rotation to zero.
+
+    The browser editor measures everything in the displayed page space. PyMuPDF
+    keeps most editing APIs (text extraction, redaction, drawing) in the
+    unrotated page space, so a rotated page would make every click land in the
+    wrong place. ``remove_rotation`` keeps the visual result identical while
+    making the displayed and editable coordinate systems match.
+    """
+    if page.rotation % 360 == 0:
+        return True
+    try:
+        page.remove_rotation()
+    except Exception:
+        return False
+    return True
+
+
 def _insert_text(page: fitz.Page, item: dict) -> None:
     text = str(item.get("text") or "")[:5000]
     if not text.strip():
@@ -599,9 +617,10 @@ def _add_ocr_text_layers(
 
     for page_index in targets:
         page = doc[page_index]
-        if page.rotation % 360:
+        if page.rotation % 360 and not normalise_page_rotation(page):
             warnings.append(
-                f"Halaman {page_index + 1} diputar, sehingga OCR otomatis dilewati."
+                f"Halaman {page_index + 1} diputar dan rotasinya tidak dapat "
+                "diluruskan, sehingga OCR otomatis dilewati."
             )
             continue
         try:
@@ -878,6 +897,23 @@ def apply_edits(ctx: ConversionContext) -> ConversionResult:
     doc = _open_pdf(pdf_inputs[0])
     warnings: list[str] = _external_edit_notes(doc)
     output = ctx.workdir / "edited.pdf"
+    # The editor sends coordinates measured on the rendered (displayed) page.
+    # Flatten /Rotate so PyMuPDF's unrotated editing APIs use the same space.
+    rotated_pages: list[int] = []
+    for page_index in range(doc.page_count):
+        page = doc[page_index]
+        if page.rotation % 360:
+            rotated_pages.append(page_index + 1)
+            if not normalise_page_rotation(page):
+                warnings.append(
+                    f"Halaman {page_index + 1}: rotasi tidak dapat diluruskan; "
+                    "elemen pada halaman ini mungkin tidak sejajar."
+                )
+    if rotated_pages:
+        warnings.append(
+            "Rotasi halaman diluruskan otomatis agar teks dapat diedit. "
+            "Tampilan PDF hasil edit tetap sama."
+        )
     try:
         direct_edits = [
             item

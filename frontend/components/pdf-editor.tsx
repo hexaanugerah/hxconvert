@@ -5,9 +5,11 @@ import type { PDFDocumentProxy } from "pdfjs-dist";
 import {
   ArrowLeft,
   CheckCircle2,
+  ChevronRight,
   Circle,
   Download,
   FileText,
+  HelpCircle,
   ImagePlus,
   Loader2,
   Minus,
@@ -21,6 +23,7 @@ import {
   Trash2,
   Type,
   Undo2,
+  X,
   XCircle,
 } from "lucide-react";
 import Link from "next/link";
@@ -39,13 +42,14 @@ import { createConversion, getJob } from "@/services/conversions";
 import { getFormats } from "@/services/formats";
 import { getOcrPageLayout, getPdfDrawings, getPdfPageWithoutShapes, type PdfDrawing } from "@/services/pdf";
 
-const MAX_EDITOR_PAGES = 20;
+const MAX_EDITOR_PAGES = 50;
 const MAX_ASSETS = 4;
 const MIN_SHAPE_SIZE = 4;
 const HISTORY_LIMIT = 60;
 const MAX_TEXT_RUNS_PER_PAGE = 700;
 const DRAFT_KEY = "docuconvert.pdf-editor.draft.v2";
 const LEGACY_DRAFT_KEY = "docuconvert.pdf-editor.draft.v1";
+const GUIDE_KEY = "docuconvert.pdf-editor.guide.v1";
 
 type Mode = "select" | "text" | "image" | "rect" | "ellipse" | "line";
 type ShapeType = "rect" | "ellipse";
@@ -201,13 +205,28 @@ const FONT_STACK: Record<TextItem["font"], string> = {
   courier: "'Courier New', Courier, monospace",
 };
 
-const TOOL_BUTTONS: { mode: Mode; label: string; icon: typeof Type }[] = [
-  { mode: "select", label: "Pilih", icon: MousePointer2 },
-  { mode: "text", label: "Teks", icon: Type },
-  { mode: "image", label: "Gambar", icon: ImagePlus },
-  { mode: "rect", label: "Kotak", icon: Square },
-  { mode: "ellipse", label: "Elips", icon: Circle },
-  { mode: "line", label: "Garis", icon: Minus },
+const TOOL_BUTTONS: { mode: Mode; label: string; hint: string; icon: typeof Type }[] = [
+  {
+    mode: "select",
+    label: "Pilih",
+    hint: "Klik teks lama untuk mengubahnya, atau pilih elemen untuk digeser.",
+    icon: MousePointer2,
+  },
+  {
+    mode: "text",
+    label: "Teks",
+    hint: "Klik halaman untuk langsung menulis teks baru.",
+    icon: Type,
+  },
+  {
+    mode: "image",
+    label: "Gambar",
+    hint: "Unggah gambar lalu klik halaman untuk menempatkannya.",
+    icon: ImagePlus,
+  },
+  { mode: "rect", label: "Kotak", hint: "Seret di halaman untuk menggambar kotak.", icon: Square },
+  { mode: "ellipse", label: "Elips", hint: "Seret di halaman untuk menggambar elips.", icon: Circle },
+  { mode: "line", label: "Garis", hint: "Seret di halaman untuk menggambar garis.", icon: Minus },
 ];
 
 function terminal(status: string | undefined): boolean {
@@ -558,14 +577,18 @@ export function PdfEditor() {
   const [activeAsset, setActiveAsset] = useState(0);
   const [items, setItems] = useState<EditItem[]>([]);
   const [editingRun, setEditingRun] = useState<PdfTextRun | null>(null);
-  const [editingItem, setEditingItem] = useState<TextEditItem | null>(null);
+  const [editingItem, setEditingItem] = useState<TextItem | TextEditItem | null>(null);
   const [editValue, setEditValue] = useState("");
+  const [showGuide, setShowGuide] = useState(false);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const newTextIdsRef = useRef<Set<string>>(new Set());
   const [ocrLanguage, setOcrLanguage] = useState("eng+ind");
   const [ocrPending, setOcrPending] = useState<number | null>(null);
   const ocrLanguageRef = useRef(ocrLanguage);
   const ocrQueueRef = useRef<{ file: File; page: EditorPage }[]>([]);
   const ocrRequestedRef = useRef<Set<string>>(new Set());
   const ocrBusyRef = useRef(false);
+  const ocrNotifiedRef = useRef(false);
   const [mode, setMode] = useState<Mode>("select");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activePage, setActivePage] = useState(1);
@@ -596,16 +619,23 @@ export function PdfEditor() {
   const autoSaveTimerRef = useRef<number | null>(null);
   const pdfOpenedAtRef = useRef(0);
   const pdfFileRef = useRef<File | null>(null);
+  const appliedSignatureRef = useRef<string | null>(null);
 
   useEffect(() => {
     ocrLanguageRef.current = ocrLanguage;
   }, [ocrLanguage]);
-  const cancelEditRef = useRef(false);
+  // ID of the edit that was cancelled with Escape. Tracking the target keeps
+  // the next edit safe even when unmounting the input skips its blur event.
+  const cancelEditRef = useRef<string | null>(null);
 
   const selected = useMemo(
     () => items.find((item) => item.id === selectedId) ?? null,
     [items, selectedId],
   );
+
+  // Changing the layout after applying must not leave an old download looking
+  // current, so the applied state is identified by its serialised items.
+  const editSignature = useMemo(() => JSON.stringify(serializeItems(items)), [items]);
 
   // Drafts live in this browser only: the PDF itself is not stored, so the same
   // file is re-selected later and its element layout is restored by name+size.
@@ -618,6 +648,14 @@ export function PdfEditor() {
       if (parsed) setSavedDraft(parsed);
     } catch {
       // Private mode or disabled storage: the editor still works without drafts.
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem(GUIDE_KEY) !== "dismissed") setShowGuide(true);
+    } catch {
+      setShowGuide(true);
     }
   }, []);
 
@@ -648,6 +686,8 @@ export function PdfEditor() {
     setOcrPending(null);
     ocrQueueRef.current = [];
     ocrRequestedRef.current.clear();
+    ocrNotifiedRef.current = false;
+    appliedSignatureRef.current = null;
     setSelectedId(null);
     setActivePage(1);
     setJobId(null);
@@ -696,64 +736,63 @@ export function PdfEditor() {
           }).promise;
 
           // Collect the real text layer so every visible text run can be
-          // clicked and edited in place. Rotated pages are skipped because the
-          // run boxes would need the rotated viewport transform.
+          // clicked and edited in place. The viewport transform maps text
+          // coordinates onto the displayed page, including rotated pages.
           const texts: PdfTextRun[] = [];
           let textsTruncated = false;
-          if (!base.rotation) {
-            try {
-              const content = await page.getTextContent();
-              const styles = content.styles as Record<string, { fontFamily?: string }>;
-              textItems: for (const raw of content.items) {
-                if (!("str" in raw)) continue;
-                if (!raw.str.trim()) continue;
-                const width = raw.width;
-                const fontSize = Math.max(
-                  4,
-                  Math.hypot(raw.transform[2], raw.transform[3]) || raw.height || 10,
-                );
-                const x = raw.transform[4];
-                const top = base.height - raw.transform[5] - fontSize;
-                if (!Number.isFinite(x) || !Number.isFinite(top) || width <= 0) continue;
-                if (x < -2 || top < -2 || x > base.width || top > base.height) continue;
-                const family = styles?.[raw.fontName]?.fontFamily ?? "";
-                const { font, bold, italic } = inferRunFont(raw.fontName, family);
-                const words = splitTextIntoWordBoxes(
-                  raw.str,
-                  x,
-                  width,
-                  fontSize,
-                  family,
+          try {
+            const content = await page.getTextContent();
+            const styles = content.styles as Record<string, { fontFamily?: string }>;
+            textItems: for (const raw of content.items) {
+              if (!("str" in raw)) continue;
+              if (!raw.str.trim()) continue;
+              const width = raw.width;
+              const transformed = pdfjs.Util.transform(base.transform, raw.transform);
+              const fontSize = Math.max(
+                4,
+                Math.hypot(transformed[2], transformed[3]) || raw.height || 10,
+              );
+              const x = transformed[4];
+              const top = transformed[5] - fontSize;
+              if (!Number.isFinite(x) || !Number.isFinite(top) || width <= 0) continue;
+              if (x < -2 || top < -2 || x > base.width || top > base.height) continue;
+              const family = styles?.[raw.fontName]?.fontFamily ?? "";
+              const { font, bold, italic } = inferRunFont(raw.fontName, family);
+              const words = splitTextIntoWordBoxes(
+                raw.str,
+                x,
+                width,
+                fontSize,
+                family,
+                bold,
+                italic,
+                context,
+              );
+              for (const word of words) {
+                if (texts.length >= MAX_TEXT_RUNS_PER_PAGE) {
+                  textsTruncated = true;
+                  break textItems;
+                }
+                texts.push({
+                  id: newId(),
+                  page: number,
+                  text: word.text,
+                  x: word.x,
+                  y: top,
+                  w: Math.max(0.5, word.w),
+                  h: fontSize,
+                  size: fontSize,
+                  font,
                   bold,
                   italic,
-                  context,
-                );
-                for (const word of words) {
-                  if (texts.length >= MAX_TEXT_RUNS_PER_PAGE) {
-                    textsTruncated = true;
-                    break textItems;
-                  }
-                  texts.push({
-                    id: newId(),
-                    page: number,
-                    text: word.text,
-                    x: word.x,
-                    y: top,
-                    w: Math.max(0.5, word.w),
-                    h: fontSize,
-                    size: fontSize,
-                    font,
-                    bold,
-                    italic,
-                    color: "#111111",
-                    source: "pdf",
-                  });
-                }
+                  color: "#111111",
+                  source: "pdf",
+                });
               }
-            } catch {
-              // A PDF without a usable text layer is still editable with new
-              // text boxes; direct text editing is unavailable until OCR runs.
             }
+          } catch {
+            // A PDF without a usable text layer is still editable with new
+            // text boxes; direct text editing is unavailable until OCR runs.
           }
           if (texts.length) {
             try {
@@ -899,6 +938,18 @@ export function PdfEditor() {
     }
   }, [wordJob?.id, wordJob?.status]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    if (job?.status !== "completed") return;
+    const applied = appliedSignatureRef.current;
+    if (!applied || applied === editSignature) return;
+    // The document changed after it was applied: hide the stale download and
+    // ask the user to apply the new layout.
+    appliedSignatureRef.current = null;
+    setJobId(null);
+    setWordJobId(null);
+    setFormError(null);
+  }, [editSignature, job?.status]);
+
   // Delete the selected element with the keyboard, but never while typing in
   // the property fields.
   useEffect(() => {
@@ -955,6 +1006,7 @@ export function PdfEditor() {
       setFormError(null);
       setJobId(created.id);
       setWordJobId(null);
+      appliedSignatureRef.current = editSignature;
     },
     onError: (error: Error) => {
       setFormError(error.message);
@@ -1015,7 +1067,7 @@ export function PdfEditor() {
     setEditingItem(null);
     setMode("select");
     setActivePage(run.page);
-    cancelEditRef.current = false;
+    cancelEditRef.current = null;
     setEditingRun(run);
     setEditValue(run.text);
   }
@@ -1094,13 +1146,13 @@ export function PdfEditor() {
     window.addEventListener("pointerup", onUp);
   }
 
-  function beginItemEdit(item: TextEditItem) {
+  function beginItemEdit(item: TextItem | TextEditItem) {
     if (mode !== "select") return;
     setSelectedId(item.id);
     setEditingRun(null);
     setMode("select");
     setActivePage(item.page);
-    cancelEditRef.current = false;
+    cancelEditRef.current = null;
     setEditingItem(item);
     setEditValue(item.text);
   }
@@ -1166,15 +1218,35 @@ export function PdfEditor() {
   }
 
   function commitItemEdit() {
-    if (cancelEditRef.current) {
-      cancelEditRef.current = false;
+    const item = editingItem;
+    if (!item) return;
+    if (cancelEditRef.current === item.id) {
+      cancelEditRef.current = null;
       setEditingItem(null);
       return;
     }
-    const item = editingItem;
-    if (!item) return;
     setEditingItem(null);
     const value = editValue.trim();
+    if (item.type === "text") {
+      const isNew = newTextIdsRef.current.delete(item.id);
+      if (!value) {
+        // An empty text box would be invisible: remove it instead.
+        if (!isNew) recordHistory();
+        setItems((current) => current.filter((entry) => entry.id !== item.id));
+        setSelectedId((current) => (current === item.id ? null : current));
+        return;
+      }
+      if (value === item.text.trim()) return;
+      if (!isNew) recordHistory();
+      setItems((current) =>
+        current.map((entry) =>
+          entry.id === item.id && entry.type === "text"
+            ? { ...entry, text: value }
+            : entry,
+        ),
+      );
+      return;
+    }
     if (!value || value === item.text.trim()) return;
     recordHistory();
     setItems((current) =>
@@ -1186,10 +1258,14 @@ export function PdfEditor() {
     );
   }
 
-  function escapeItemEdit(item: TextEditItem) {
-    cancelEditRef.current = true;
+  function escapeItemEdit(item: TextItem | TextEditItem) {
+    cancelEditRef.current = item.id;
     setEditValue(item.text);
     setEditingItem(null);
+    if (item.type === "text" && newTextIdsRef.current.delete(item.id)) {
+      setItems((current) => current.filter((entry) => entry.id !== item.id));
+      setSelectedId((current) => (current === item.id ? null : current));
+    }
   }
 
   function ocrRequestKey(file: File, pageNumber: number): string {
@@ -1261,7 +1337,6 @@ export function PdfEditor() {
         });
       if (!runs.length) {
         ocrRequestedRef.current.delete(ocrRequestKey(file, page.number));
-        toast.message("OCR tidak menemukan teks di halaman ini.");
         return;
       }
       try {
@@ -1276,13 +1351,22 @@ export function PdfEditor() {
             : entry,
         ),
       );
-      toast.success(`${runs.length} kata teks terdeteksi`, {
-        description: "Klik satu kata pada halaman untuk mengeditnya.",
-      });
+      // OCR runs page by page in the background. Announce it once instead of
+      // flashing a toast for every scanned page in the document.
+      if (!ocrNotifiedRef.current) {
+        ocrNotifiedRef.current = true;
+        toast.success("Teks pindai siap diedit", {
+          description: "Klik kata pada halaman hasil pindai untuk mengubahnya.",
+        });
+      }
     } catch (error) {
       ocrRequestedRef.current.delete(ocrRequestKey(file, page.number));
       toast.error("OCR halaman gagal", {
         description: error instanceof Error ? error.message : "Terjadi kesalahan saat OCR.",
+        action: {
+          label: "Coba lagi",
+          onClick: () => requestPageOcr(page),
+        },
       });
     } finally {
       setOcrPending(null);
@@ -1290,13 +1374,13 @@ export function PdfEditor() {
   }
 
   function commitRunEdit() {
-    if (cancelEditRef.current) {
-      cancelEditRef.current = false;
+    const run = editingRun;
+    if (!run) return;
+    if (cancelEditRef.current === run.id) {
+      cancelEditRef.current = null;
       setEditingRun(null);
       return;
     }
-    const run = editingRun;
-    if (!run) return;
     setEditingRun(null);
     const value = editValue.trim();
     if (!value || value === run.text.trim()) return;
@@ -1307,7 +1391,7 @@ export function PdfEditor() {
   }
 
   function escapeRunEdit(run: PdfTextRun) {
-    cancelEditRef.current = true;
+    cancelEditRef.current = run.id;
     setEditValue(run.text);
     setEditingRun(null);
   }
@@ -1460,7 +1544,7 @@ export function PdfEditor() {
       page: page.number,
       x,
       y: clamp(y - 8, 0, page.heightPt),
-      text: "Teks baru",
+      text: "",
       size: 14,
       color: "#111111",
       font: "helv",
@@ -1468,9 +1552,17 @@ export function PdfEditor() {
       italic: false,
     };
     recordHistory();
+    newTextIdsRef.current.add(item.id);
     setItems((current) => [...current, item]);
     setSelectedId(item.id);
     setMode("select");
+    // Show the input right where the user clicked instead of making them find
+    // the property panel and retype the default placeholder.
+    cancelEditRef.current = null;
+    setEditingRun(null);
+    setEditingItem(item);
+    setEditValue("");
+    setActivePage(page.number);
   }
 
   function addImage(page: EditorPage, x: number, y: number) {
@@ -1793,6 +1885,7 @@ export function PdfEditor() {
     );
     const offset = assets.length;
     setAssets((current) => [...current, ...loaded]);
+    if (offset === 0) setActiveAsset(0);
     // Restored drafts keep the original image filename; re-link those items as
     // soon as the matching picture is uploaded again.
     setItems((current) =>
@@ -1817,6 +1910,31 @@ export function PdfEditor() {
         ),
     );
     setActiveAsset((current) => clamp(current >= index ? current - 1 : current, 0, MAX_ASSETS - 1));
+  }
+
+  function handleToolSelect(nextMode: Mode) {
+    setMode(nextMode);
+    // The image tool needs a picture first; opening the picker right away
+    // removes the hidden "upload, then click Gambar" two-step dance.
+    if (nextMode === "image" && assets.length === 0) {
+      imageInputRef.current?.click();
+    }
+  }
+
+  function dismissGuide() {
+    setShowGuide(false);
+    try {
+      window.localStorage.setItem(GUIDE_KEY, "dismissed");
+    } catch {
+      // The guide simply reappears next time when storage is unavailable.
+    }
+  }
+
+  function goToPage(pageNumber: number) {
+    setActivePage(pageNumber);
+    document
+      .querySelector<HTMLElement>(`[data-pdf-page="${pageNumber}"]`)
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   function resetEditor() {
@@ -1855,6 +1973,13 @@ export function PdfEditor() {
 
   const canUndo = historyRef.current.past.length > 0;
   const canRedo = historyRef.current.future.length > 0;
+  const activeChanges = items.filter(
+    // A deleted vector shape is a real change, but an uncommitted empty text
+    // box (the user is still typing) must not enable the apply button yet.
+    (item) => !(item.type === "text" && !item.text.trim()),
+  );
+  const totalChanges = activeChanges.length;
+  const editedPages = new Set(activeChanges.map((item) => item.page));
   const missingAssetCount = items.filter(
     (item) => item.type === "image" && !assets[item.asset],
   ).length;
@@ -1951,7 +2076,7 @@ export function PdfEditor() {
   }
 
   return (
-    <div className="container max-w-7xl pt-8 pb-24 sm:pt-10">
+    <div className="container max-w-7xl pt-8 pb-36 sm:pt-10">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Link
           href="/edit"
@@ -2003,6 +2128,43 @@ export function PdfEditor() {
       {!loadingPdf && !loadError && pages.length > 0 && (
         <div className="mt-6 grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
           <div className="min-w-0 space-y-4">
+            {showGuide && totalChanges === 0 && (
+              <div className="flex items-start gap-3 rounded-xl border border-primary/25 bg-primary/[0.04] p-3.5">
+                <span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-full bg-primary/10 text-primary">
+                  <HelpCircle className="h-4 w-4" />
+                </span>
+                <div className="min-w-0 flex-1 space-y-1.5 text-xs">
+                  <p className="text-sm font-medium">Cara pakai singkat</p>
+                  <ol className="flex flex-wrap items-center gap-1 text-muted-foreground">
+                    <li className="inline-flex items-center gap-1">
+                      <span className="font-medium text-foreground">1.</span> Pilih alat
+                    </li>
+                    <ChevronRight className="h-3 w-3 shrink-0" />
+                    <li className="inline-flex items-center gap-1">
+                      <span className="font-medium text-foreground">2.</span> Klik halaman
+                    </li>
+                    <ChevronRight className="h-3 w-3 shrink-0" />
+                    <li className="inline-flex items-center gap-1">
+                      <span className="font-medium text-foreground">3.</span> Terapkan edit
+                    </li>
+                  </ol>
+                  <p className="text-muted-foreground">
+                    Untuk mengubah teks lama: pilih <b className="text-foreground">Pilih</b>,
+                    lalu klik kata yang ingin diganti. Untuk menambah teks: pilih{" "}
+                    <b className="text-foreground">Teks</b>, klik halaman, dan langsung ketik.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={dismissGuide}
+                  className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                  aria-label="Tutup panduan"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            )}
+
             <Card>
               <CardContent className="space-y-3 p-3">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -2014,12 +2176,13 @@ export function PdfEditor() {
                         type="button"
                         size="sm"
                         variant={mode === tool.mode ? "default" : "outline"}
-                        onClick={() => setMode(tool.mode)}
+                        onClick={() => handleToolSelect(tool.mode)}
                         disabled={busy}
-                        title={tool.label}
+                        title={`${tool.label} — ${tool.hint}`}
+                        aria-pressed={mode === tool.mode}
                       >
                         <Icon className="h-4 w-4" />
-                        <span className="hidden sm:inline">{tool.label}</span>
+                        <span>{tool.label}</span>
                       </Button>
                     );
                   })}
@@ -2052,11 +2215,20 @@ export function PdfEditor() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div
+                  className={cn(
+                    "flex flex-wrap items-center gap-2",
+                    mode !== "image" && assets.length === 0 && missingAssetCount === 0 && "hidden",
+                  )}
+                >
                   <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm">
                     <ImagePlus className="h-4 w-4 text-primary" />
-                    Tambah gambar
+                    Unggah gambar
+                    <span className="text-xs text-muted-foreground">
+                      {assets.length}/{MAX_ASSETS}
+                    </span>
                     <input
+                      ref={imageInputRef}
                       type="file"
                       accept=".png,.jpg,.jpeg,.webp"
                       multiple
@@ -2070,7 +2242,8 @@ export function PdfEditor() {
                   </label>
                   {assets.length === 0 && (
                     <span className="text-xs text-muted-foreground">
-                      Unggah gambar, lalu pilih “Gambar” dan klik halaman.
+                      Pilih <b className="font-medium text-foreground">Gambar</b> untuk
+                      mengunggah sekaligus menempatkan gambar.
                     </span>
                   )}
                   {assets.map((asset, index) => (
@@ -2106,42 +2279,77 @@ export function PdfEditor() {
                   ))}
                 </div>
 
-                <p className="text-[11px] text-muted-foreground">
-                  {mode === "select" &&
-                    "Klik teks lama pada halaman untuk mengeditnya langsung. Klik elemen untuk memilih, seret untuk memindahkan, atau tekan Delete."}
-                  {mode === "text" && "Klik halaman untuk menempatkan kotak teks baru."}
-                  {mode === "image" && "Pilih salah satu gambar di atas, lalu klik halaman."}
-                  {(mode === "rect" || mode === "ellipse" || mode === "line") &&
-                    "Seret di halaman untuk menggambar bentuk."}
-                </p>
-                {pages.some((page) => page.texts.length === 0) && ocrAvailable && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
                   <p className="text-[11px] text-muted-foreground">
-                    Halaman pindai dideteksi otomatis dengan OCR saat mulai terlihat.
+                    {mode === "select" &&
+                      "Klik kata untuk mengganti teks. Seret elemen untuk memindahkan; klik dua kali teks tambahan untuk mengubahnya."}
+                    {mode === "text" && "Klik halaman: kotak teks langsung terbuka dan siap diketik."}
+                    {mode === "image" && "Klik halaman untuk menempatkan gambar yang dipilih."}
+                    {(mode === "rect" || mode === "ellipse" || mode === "line") &&
+                      "Seret di halaman untuk menggambar bentuk."}
                   </p>
-                )}
-                {pages.some((page) => page.texts.length === 0) && (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-muted-foreground">
-                        Bahasa OCR otomatis
-                      </span>
-                      <Select
-                        value={ocrLanguage}
-                        onChange={(event) => setOcrLanguage(event.target.value)}
-                        className="h-7 w-auto text-xs"
-                        aria-label="Bahasa OCR"
+                  <span className="text-[11px] text-muted-foreground">
+                    Halaman {activePage} dari {pages.length}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  <span className="shrink-0 text-[11px] font-medium text-muted-foreground">
+                    Halaman
+                  </span>
+                  {pages.map((page) => {
+                    const changed = editedPages.has(page.number);
+                    const pending = ocrPending === page.number;
+                    return (
+                      <button
+                        key={page.number}
+                        type="button"
+                        onClick={() => goToPage(page.number)}
+                        className={cn(
+                          "relative flex h-7 min-w-7 shrink-0 items-center justify-center gap-1 rounded-md border px-1.5 text-[11px] transition-colors",
+                          activePage === page.number
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : "bg-background hover:bg-muted",
+                          changed && activePage !== page.number && "border-primary/50",
+                        )}
+                        aria-label={`Ke halaman ${page.number}${
+                          changed ? " (ada perubahan)" : ""
+                        }`}
+                        aria-current={activePage === page.number ? "page" : undefined}
                       >
-                        <option value="eng+ind">Indonesia + Inggris</option>
-                        <option value="eng">Inggris</option>
-                        <option value="ind">Indonesia</option>
-                      </Select>
-                    </div>
-                    {!ocrAvailable && (
-                      <p className="text-[11px] text-amber-600">
-                        OCR belum tersedia di server, jadi teks pada halaman pindai belum bisa
-                        diklik.
+                        {pending ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          page.number
+                        )}
+                        {changed && activePage !== page.number && (
+                          <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-primary" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {pages.some((page) => page.texts.length === 0) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+                    <div>
+                      <p className="text-[11px] font-medium">Teks hasil pindai (OCR)</p>
+                      <p className="text-[11px] text-muted-foreground">
+                        {ocrAvailable
+                          ? "Halaman pindai diproses otomatis saat mulai terlihat."
+                          : "OCR belum tersedia di server, jadi teks pindai belum bisa diklik."}
                       </p>
-                    )}
+                    </div>
+                    <Select
+                      value={ocrLanguage}
+                      onChange={(event) => setOcrLanguage(event.target.value)}
+                      className="h-7 w-auto text-xs"
+                      aria-label="Bahasa OCR"
+                    >
+                      <option value="eng+ind">Indonesia + Inggris</option>
+                      <option value="eng">Inggris</option>
+                      <option value="ind">Indonesia</option>
+                    </Select>
                   </div>
                 )}
                 {missingAssetCount > 0 && (
@@ -2159,7 +2367,7 @@ export function PdfEditor() {
                   key={page.number}
                   data-pdf-page={page.number}
                   className={cn(
-                    "rounded-lg border bg-muted/20 p-2",
+                    "scroll-mt-24 rounded-lg border bg-muted/20 p-2",
                     activePage === page.number && "border-primary/50",
                   )}
                   onClick={() => setActivePage(page.number)}
@@ -2393,22 +2601,45 @@ export function PdfEditor() {
                         style={{
                           left: editingItem.x * (page.displayWidth / page.widthPt),
                           top: editingItem.y * (page.displayHeight / page.heightPt),
-                          width: Math.max(
-                            editingItem.w * (page.displayWidth / page.widthPt),
-                            110,
-                          ),
-                          height: Math.max(
-                            editingItem.h * (page.displayHeight / page.heightPt),
-                            26,
-                          ),
+                          width:
+                            editingItem.type === "text-edit"
+                              ? Math.max(
+                                  editingItem.w * (page.displayWidth / page.widthPt),
+                                  110,
+                                )
+                              : Math.max(
+                                  160,
+                                  (editValue.length || 1) *
+                                    editingItem.size *
+                                    (page.displayWidth / page.widthPt) *
+                                    0.62 +
+                                    24,
+                                ),
+                          height:
+                            editingItem.type === "text-edit"
+                              ? Math.max(
+                                  editingItem.h * (page.displayHeight / page.heightPt),
+                                  26,
+                                )
+                              : Math.max(
+                                  26,
+                                  editingItem.size *
+                                    (page.displayHeight / page.heightPt) *
+                                    1.5,
+                                ),
                         }}
                         onPointerDown={(event) => event.stopPropagation()}
                       >
                         <input
                           autoFocus
                           value={editValue}
+                          placeholder="Ketik teks…"
                           onChange={(event) => setEditValue(event.target.value)}
-                          onFocus={(event) => event.currentTarget.select()}
+                          onFocus={(event) => {
+                            if (editingItem.type === "text-edit") {
+                              event.currentTarget.select();
+                            }
+                          }}
                           onBlur={commitItemEdit}
                           onKeyDown={(event) => {
                             if (event.key === "Enter") {
@@ -2426,7 +2657,7 @@ export function PdfEditor() {
                               editingItem.size * (page.displayHeight / page.heightPt),
                             ),
                           }}
-                          aria-label="Edit teks hasil edit"
+                          aria-label="Edit teks"
                         />
                       </div>
                     )}
@@ -2660,7 +2891,11 @@ export function PdfEditor() {
             <Card>
               <CardHeader className="pb-3">
                 <CardTitle className="text-base">Terapkan &amp; ekspor</CardTitle>
-                <CardDescription>{items.length} elemen susunan</CardDescription>
+                <CardDescription>
+                  {totalChanges > 0
+                    ? `${totalChanges} perubahan · ${editedPages.size} halaman`
+                    : "Belum ada perubahan"}
+                </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
                 {formError && (
@@ -2676,7 +2911,7 @@ export function PdfEditor() {
                 <Button
                   className="w-full"
                   onClick={() => createMutation.mutate()}
-                  disabled={busy || createMutation.isPending || !items.length}
+                  disabled={busy || createMutation.isPending || !totalChanges}
                 >
                   {createMutation.isPending || job?.status === "queued" || job?.status === "processing" ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -2685,6 +2920,11 @@ export function PdfEditor() {
                   )}
                   {busy ? "Memproses…" : "Terapkan edit"}
                 </Button>
+                {!totalChanges && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Klik teks di halaman atau tambahkan elemen untuk mulai.
+                  </p>
+                )}
 
                 {job?.status === "processing" && (
                   <p className="text-xs text-muted-foreground">Menerapkan elemen ke PDF…</p>
@@ -2815,6 +3055,83 @@ export function PdfEditor() {
           </aside>
         </div>
       )}
+
+      {!loadingPdf && !loadError && pages.length > 0 && (
+        <div className="fixed inset-x-0 bottom-0 z-30 border-t bg-background/95 px-4 py-3 shadow-[0_-8px_30px_rgba(15,23,42,0.08)] backdrop-blur">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1" aria-live="polite">
+              <p className="truncate text-sm font-medium">
+                {job?.status === "completed"
+                  ? "PDF hasil edit siap"
+                  : totalChanges > 0
+                    ? `${totalChanges} perubahan siap diterapkan`
+                    : "Belum ada perubahan"}
+              </p>
+              <p className="truncate text-xs text-muted-foreground">
+                {job?.status === "completed"
+                  ? job.output_filename
+                  : busy
+                    ? "Memproses dokumen…"
+                    : totalChanges > 0
+                      ? "Periksa hasilnya di halaman, lalu unduh."
+                      : "Klik kata atau tambah elemen."}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {job?.status === "completed" ? (
+                <>
+                  <Button
+                    variant="outline"
+                    onClick={() => wordMutation.mutate()}
+                    disabled={
+                      wordMutation.isPending ||
+                      wordQuery.data?.status === "queued" ||
+                      wordQuery.data?.status === "processing"
+                    }
+                  >
+                    {wordMutation.isPending ||
+                    wordQuery.data?.status === "queued" ||
+                    wordQuery.data?.status === "processing" ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <FileText className="h-4 w-4" />
+                    )}
+                    <span className="hidden sm:inline">Versi Word</span>
+                  </Button>
+                  <Button
+                    onClick={() =>
+                      void handleDownload(
+                        job.download_url,
+                        job.output_filename || "edited.pdf",
+                      )
+                    }
+                    disabled={downloading}
+                  >
+                    {downloading ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Download className="h-4 w-4" />
+                    )}
+                    Unduh PDF
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  onClick={() => createMutation.mutate()}
+                  disabled={!totalChanges || busy || createMutation.isPending}
+                >
+                  {busy || createMutation.isPending ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-4 w-4" />
+                  )}
+                  Terapkan edit
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -2842,7 +3159,7 @@ function EditorElement({
     item: LineItem,
     endpoint: "start" | "end",
   ) => void;
-  onOpenTextEdit: (item: TextEditItem) => void;
+  onOpenTextEdit: (item: TextItem | TextEditItem) => void;
 }) {
   const common = {
     left: item.x * scaleX,
@@ -2865,6 +3182,11 @@ function EditorElement({
           whiteSpace: "pre-wrap",
         }}
         onPointerDown={(event) => onPointerDown(event, item)}
+        onDoubleClick={(event) => {
+          event.stopPropagation();
+          onOpenTextEdit(item);
+        }}
+        title="Klik dua kali untuk mengubah teks"
       >
         {item.text || " "}
       </div>

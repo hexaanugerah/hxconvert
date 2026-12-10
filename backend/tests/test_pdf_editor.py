@@ -412,6 +412,171 @@ def test_edit_pdf_scanned_page_without_ocr_warns(client, monkeypatch):
     assert job["download_url"]
 
 
+def _rotated_pdf() -> bytes:
+    """A landscape page stored with /Rotate 90, like many scanned documents.
+
+    The text is written rotated in storage so it appears horizontal once the
+    page rotation is applied, which is the common layout of a rotated scan.
+    """
+    import fitz
+
+    document = fitz.open()
+    page = document.new_page(width=500, height=300)
+    page.insert_text((50, 250), "Halo lama", fontsize=18, rotate=90)
+    page.draw_rect(fitz.Rect(60, 60, 200, 220), color=(0, 0, 1), width=2)
+    page.set_rotation(90)
+    data = document.tobytes()
+    document.close()
+    return data
+
+
+def test_ocr_layout_supports_rotated_pages(client, monkeypatch):
+    import app.api.v1.pdf as pdf_api
+
+    monkeypatch.setattr(pdf_api, "ocr_available", lambda: True)
+    monkeypatch.setattr(
+        pdf_api,
+        "ocr_pdf_page_lines",
+        lambda page, language="eng", dpi=220: [
+            {"text": "Baris pindai", "x0": 72.0, "y0": 100.0, "x1": 240.0, "y1": 120.0}
+        ],
+    )
+
+    response = client.post(
+        "/api/v1/pdf/ocr-layout",
+        data={"page_number": "1", "language": "eng"},
+        files=[("files", ("rotated.pdf", _rotated_pdf(), "application/pdf"))],
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    # The page is displayed as portrait (300x500) after its rotation is
+    # flattened, so OCR boxes use the same coordinate space as the editor.
+    assert body["width_pt"] == 300
+    assert body["height_pt"] == 500
+    assert body["runs"][0]["text"] == "Baris pindai"
+
+
+def test_drawings_on_rotated_page_use_display_coordinates(client):
+    response = client.post(
+        "/api/v1/pdf/drawings",
+        files=[("files", ("rotated.pdf", _rotated_pdf(), "application/pdf"))],
+    )
+    assert response.status_code == 200, response.text
+    page = response.json()["pages"][0]
+    assert page["drawings"], "the rotated vector shape should still be editable"
+    drawing = page["drawings"][0]
+    # The page displays as 300x500 after /Rotate 90, so the vector path must be
+    # reported in that same space and match the page image the editor overlays.
+    assert 0 <= drawing["x"] <= 300
+    assert 0 <= drawing["y"] <= 500
+    assert drawing["x"] + drawing["w"] <= 300.5
+    assert drawing["y"] + drawing["h"] <= 500.5
+    assert abs(drawing["w"] - 160) < 1
+    assert abs(drawing["h"] - 140) < 1
+
+
+def test_background_without_shapes_supports_rotated_page(client):
+    response = client.post(
+        "/api/v1/pdf/background-without-shapes",
+        data={"page_number": "1"},
+        files=[("files", ("rotated.pdf", _rotated_pdf(), "application/pdf"))],
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "image/png"
+    assert response.content.startswith(b"\x89PNG")
+
+
+def test_edit_pdf_text_edit_on_rotated_page(client):
+    import fitz
+
+    document = fitz.open(stream=_rotated_pdf(), filetype="pdf")
+    page = document[0]
+    source = page.search_for("Halo lama")[0]
+    display_source = source * page.rotation_matrix
+    document.close()
+
+    edits = {
+        "items": [
+            {
+                "type": "text-edit",
+                "page": 1,
+                "x": display_source.x0,
+                "y": display_source.y0,
+                "w": display_source.width,
+                "h": display_source.height,
+                "text": "Halo baru",
+                "size": 18,
+                "baseline": display_source.y1,
+                "source_rect": {
+                    "x": display_source.x0,
+                    "y": display_source.y0,
+                    "w": display_source.width,
+                    "h": display_source.height,
+                },
+            }
+        ]
+    }
+    job = _job(
+        client,
+        upload(
+            client,
+            "edit-pdf",
+            [("rotated.pdf", _rotated_pdf())],
+            options={"edits": json.dumps(edits)},
+        ),
+    )
+    assert any("Rotasi halaman diluruskan" in warning for warning in job["warnings"])
+
+    content = _download(client, job)
+    pdf = fitz.open(stream=content, filetype="pdf")
+    try:
+        assert pdf[0].rotation == 0
+        text = pdf[0].get_text()
+        assert "Halo baru" in text
+        assert "Halo lama" not in text
+        replaced = pdf[0].search_for("Halo baru")[0]
+        assert abs(replaced.x0 - display_source.x0) < 4
+        assert abs(replaced.y0 - display_source.y0) < 6
+    finally:
+        pdf.close()
+
+
+def test_edit_pdf_adds_text_at_display_coordinates_on_rotated_page(client):
+    import fitz
+
+    edits = {
+        "items": [
+            {
+                "type": "text",
+                "page": 1,
+                "x": 100,
+                "y": 100,
+                "text": "Catatan baru",
+                "size": 16,
+            }
+        ]
+    }
+    job = _job(
+        client,
+        upload(
+            client,
+            "edit-pdf",
+            [("rotated.pdf", _rotated_pdf())],
+            options={"edits": json.dumps(edits)},
+        ),
+    )
+
+    content = _download(client, job)
+    pdf = fitz.open(stream=content, filetype="pdf")
+    try:
+        assert pdf[0].rotation == 0
+        added = pdf[0].search_for("Catatan baru")[0]
+        assert abs(added.x0 - 100) < 2
+        assert abs(added.y0 - 100) < 8
+    finally:
+        pdf.close()
+
+
 def test_edit_pdf_reports_missing_search_text(client):
     edits = {
         "items": [
